@@ -1,0 +1,215 @@
+# Additional Asset Backend (FastAPI)
+
+Independent **FastAPI** service that generates asset fields from two photos, then **fetches** category / subcategory / make-model (and related ids/names) from **Pinecone**. It never invents master-data rows — classification fields come from the best-fit Pinecone candidate (or stay null).
+
+Same pipeline and `additional_asset/` package as the Azure Functions sibling; only the HTTP entrypoint is FastAPI (`main.py`).
+
+| | |
+|---|---|
+| **Version** | `2.0.0` (`additional_asset.__version__`) |
+| **Runtime** | Python **≥ 3.11**, Uvicorn |
+| **Models** | Gemini (vision + text + embeddings) via `google-genai` |
+| **Vector store** | Pinecone (customer-scoped master data) |
+| **Barcode** | `zxing-cpp` (optional; can be disabled) |
+| **Sibling UI** | `AA_Frontend` (static HTML/CSS/JS client) |
+| **Repo** | https://github.com/assetcues26/Additional-Asset-Backend-FastAPI |
+
+---
+
+## Pipeline
+
+1. Parse **multipart** (image files) or **JSON** (base64) — auto-detected from `Content-Type`
+2. Image prepare (resize → JPEG; edges from `ASSET_IMAGE_MAX_EDGE` / `BARCODE_IMAGE_MAX_EDGE`)
+3. **Pixel gate** (`BLANK_IMAGE_GATE_ENABLED`; when off → skip)
+4. **Phase 1 routing**
+   - `PHASE1_CONTENT_ROUTE_ENABLED=true`: skip blind view; **zxing (barcode slot only) ∥ Phase 1** in parallel; content-route prompt
+   - `PHASE1_CONTENT_ROUTE_ENABLED=false` (legacy):
+     - `BLIND_VIEW_ENABLED=true` (default): blind view ×2 → slot swap → zxing tag-first → Phase 1
+     - `BLIND_VIEW_ENABLED=false`: skip blind view; upload slot order
+5. Phase 1 Gemini call: analysis, name, description, condition, tag (vision)
+6. Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (always filter by `customerid`; optional category/asset-class filters)
+7. Selection LLM → Python joins ids/names from the chosen candidate row
+8. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
+9. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
+
+Clients should allow **≥ 120 s** for a full analyze request.
+
+---
+
+## API
+
+Base prefix: `/api`.
+
+### `POST /api/additional_asset`
+
+| Field | Required | Notes |
+|-------|----------|--------|
+| `assetimage` / `AssetImage` | yes | File (multipart) or base64 / data-URL (JSON) |
+| `barcodeimage` / `BarcodeImage` | yes | Tag / barcode photo |
+| `customerid` / `CustomerId` | yes | Positive integer |
+| `categoryid` / `CategoryId` | no | Scoped Pinecone filter when set |
+| `assetclassid` / `AssetClassId` | no | Scoped Pinecone filter when set |
+
+**JSON example:**
+
+```json
+{
+  "AssetImage": "<base64 or data:image/...;base64,...>",
+  "BarcodeImage": "<base64>",
+  "CustomerId": 123,
+  "CategoryId": 456,
+  "AssetClassId": 789
+}
+```
+
+| Code | When |
+|------|------|
+| `200` | Success (including soft failures: null master-data / partial tag) |
+| `400` | Payload validation, or pipeline `IMAGE_*` errors |
+| `502` | Phase 1 hard failure (`PHASE1_*`) |
+| `500` | Unhandled server error |
+
+**Response keys (external):**  
+`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+
+### `GET /api/health`
+
+```json
+{
+  "status": "healthy",
+  "service": "additional-asset",
+  "model_active": "...",
+  "text_model": "...",
+  "pinecone_lookup": true,
+  "pixel_gate": true,
+  "phase1_content_route": false,
+  "blind_view": true,
+  "accept_multipart": true,
+  "accept_json": true,
+  "timestamp": "..."
+}
+```
+
+---
+
+## Local setup
+
+Prerequisites: Python 3.11+.
+
+```bash
+python -m venv .venv
+
+# Windows
+.venv\Scripts\activate
+
+# macOS / Linux
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+copy .env.example .env   # Windows
+# cp .env.example .env   # macOS / Linux
+```
+
+Fill at least:
+
+- `GEMINI_API_KEY`
+- `PINECONE_API_KEY`
+- `PINECONE_INDEX_NAME`
+
+Start:
+
+```bash
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+- Health: `http://localhost:8000/api/health`
+- Docs: `http://localhost:8000/docs`
+
+### Frontend (`AA_Frontend`)
+
+In API settings, set base URL to:
+
+```text
+http://localhost:8000
+```
+
+CORS defaults to `*` (`CORS_ALLOW_ORIGINS`).
+
+---
+
+## Environment variables
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `GEMINI_API_KEY` | — | **Required** for live calls |
+| `GEMINI_USE` | `true` | Master switch for Gemini |
+| `GEMINI_MODEL_NAME` | `gemini-3.5-flash-lite` | Vision + unified Phase 1 |
+| `GEMINI_TEXT_MODEL_NAME` | `gemini-3.5-flash-lite` | Pinecone selection |
+| `GEMINI_CALL_TIMEOUT_SEC` | `30` | Per LLM call |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `2000` | Cap for larger prompts |
+| `GEMINI_DEFAULT_OUTPUT_TOKENS` | `500` | Default generation budget |
+| `ASSET_IMAGE_MAX_EDGE` | `896` | Longest edge after prepare |
+| `BARCODE_IMAGE_MAX_EDGE` | `768` | Longest edge after prepare |
+| `IMAGE_JPEG_QUALITY` | `80` | Prepare quality |
+| `BLANK_IMAGE_GATE_ENABLED` | `true` | Pixel gate on/off |
+| `PHASE1_CONTENT_ROUTE_ENABLED` | `false` | Content-route Phase 1 |
+| `BLIND_VIEW_ENABLED` | `true` | Legacy path; ignored when content-route is on |
+| `CONDITION_DETAIL_LEVEL` | `minimal` | Condition prompt detail |
+| `PHASE2_IMAGE_ANALYSIS_MAX_CHARS` | `350` | Truncation into Pinecone search text |
+| `PROMPT_HOT_RELOAD` | `false` | Reload `.md` prompts each call (dev) |
+| `PROMPT_CACHE_HOIST` | `true` | Hoist `[[VARCTX_*]]` for cache friendliness |
+| `EMBEDDING_MODEL_NAME` | `gemini-embedding-001` | Pinecone query embedding |
+| `EMBEDDING_DIMENSION` | `768` | Must match index |
+| `PINECONE_API_KEY` | — | **Required** when lookup enabled |
+| `PINECONE_INDEX_NAME` | — | **Required** when lookup enabled |
+| `INCLUDE_PINECONE_LOOKUP` | `true` | If false → classification fields null |
+| `PINECONE_TOP_K` | `10` | Candidate count |
+| `PINECONE_ASSET_CLASS_SCOPE_ENABLED` | `true` | Apply `AssetClassId` filter when provided |
+| `PINECONE_CATEGORY_SCOPE_ENABLED` | `true` | Retained for compatibility |
+| `BARCODE_DECODE_ENABLED` | `true` | zxing path on/off |
+| `ADDITIONAL_ASSET_ACCEPT_MULTIPART` | `true` | Hard-disable multipart |
+| `ADDITIONAL_ASSET_ACCEPT_JSON` | `true` | Hard-disable JSON |
+| `ADDITIONAL_ASSET_LOG_CANDIDATES` | `true` | Log Pinecone candidate list |
+| `LOG_LEVEL` | `INFO` | Root log level |
+| `DEBUG_LOG_TO_FILE` | `false` | Prefer `false` in cloud (ephemeral disk) |
+| `DEBUG_LOG_DIR` | `debug` | Directory for per-request debug logs |
+| `CORS_ALLOW_ORIGINS` | `*` | Comma-separated origins, or `*` |
+
+See `.env.example` for a ready template. **Never commit `.env`.**
+
+---
+
+## Layout
+
+```
+main.py                 # FastAPI routes: /api/additional_asset, /api/health
+requirements.txt        # production deps
+.env.example            # env template (commit this)
+.env                    # secrets (gitignored)
+.gitignore
+README.md
+
+additional_asset/       # business logic (pipeline, Gemini, Pinecone, prompts)
+  core/                 # config, models
+  prompts/md/           # REQUIRED at runtime — ship with the deploy
+  services/
+  utils/
+
+debug/                  # local step-log mirrors (gitignored)
+```
+
+---
+
+## Deploy (Render)
+
+1. Connect this GitHub repo to a Render **Web Service**.
+2. Build: `pip install -r requirements.txt`
+3. Start:
+
+```bash
+uvicorn main:app --host 0.0.0.0 --port $PORT
+```
+
+4. Set environment variables in the Render dashboard (at least Gemini + Pinecone keys and index name).
+5. Confirm the deploy includes `additional_asset/prompts/md/`.
+6. Allow enough request timeout for long Gemini/Pinecone runs (≥ 120 s recommended).
