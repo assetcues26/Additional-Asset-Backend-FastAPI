@@ -22,15 +22,17 @@ Same pipeline and `additional_asset/` package as the Azure Functions sibling; on
 2. Image prepare (resize → JPEG; edges from `ASSET_IMAGE_MAX_EDGE` / `BARCODE_IMAGE_MAX_EDGE`)
 3. **Pixel gate** (`BLANK_IMAGE_GATE_ENABLED`; when off → skip)
 4. **Phase 1 routing**
-   - `PHASE1_CONTENT_ROUTE_ENABLED=true`: skip blind view; **zxing (barcode slot only) ∥ Phase 1** in parallel; content-route prompt
+   - `PHASE1_CONTENT_ROUTE_ENABLED=true`: skip blind view; content-route prompt
    - `PHASE1_CONTENT_ROUTE_ENABLED=false` (legacy):
-     - `BLIND_VIEW_ENABLED=true` (default): blind view ×2 → slot swap → zxing tag-first → Phase 1
+     - `BLIND_VIEW_ENABLED=true` (default): blind view ×2 → slot swap
      - `BLIND_VIEW_ENABLED=false`: skip blind view; upload slot order
-5. Phase 1 Gemini call: analysis, name, description, condition, tag (vision)
-6. Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (always filter by `customerid`; optional category/asset-class filters)
-7. Selection LLM → Python joins ids/names from the chosen candidate row
-8. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
-9. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
+5. **Parallel after route:** **zxing ∥ (Phase 1 → Pinecone)** — Pinecone waits only on Phase 1, not zxing. Same merge rule: zxing hit replaces LLM barcode.
+6. Phase 1 Gemini call: analysis, name, description, condition, tag (vision)
+7. Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (always filter by `customerid`; optional category/asset-class filters)
+8. Selection LLM → Python joins ids/names from the chosen candidate row
+9. Join zxing + `merge_tag_fields` (zxing preferred on hit)
+10. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
+11. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
 
 Clients should allow **≥ 120 s** for a full analyze request.
 
