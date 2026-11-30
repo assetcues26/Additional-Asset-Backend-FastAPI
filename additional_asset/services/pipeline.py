@@ -17,6 +17,10 @@ from additional_asset.prompts.builders import (
 )
 from additional_asset.services.barcode_decode import decode_codes_from_image
 from additional_asset.services.condition_service import normalize_condition
+from additional_asset.services.cost_recommend_service import (
+    CostRecommendation,
+    run_cost_recommendation,
+)
 from additional_asset.services.gemini_client import call_llm_with_retry, get_shared_models
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
 from additional_asset.services.pinecone_service import (
@@ -134,6 +138,7 @@ def _run_additional_asset_inner(
         barcode_bytes=len(req.barcode_image_bytes),
         pixel_gate=config.blank_image_gate_enabled(),
         pinecone=config.include_pinecone_lookup(),
+        cost_recommendation=config.cost_recommendation_enabled(),
         phase1_content_route=config.phase1_content_route_enabled(),
         blind_view=config.blind_view_enabled(),
     )
@@ -396,123 +401,191 @@ def _run_additional_asset_inner(
             tag_pending=True,
         )
 
-        # --- Pinecone (does not wait for zxing) ---
-        if not config.include_pinecone_lookup():
-            logger.step("pinecone_query", skipped=True, reason="INCLUDE_PINECONE_LOOKUP=false")
-        else:
-            analysis = truncate_for_phase2(
-                str(response.get("imageAnalysis") or ""),
-                config.phase2_image_analysis_max_chars(),
-            )
-            search_parts = [
-                str(response.get("detectedAsset") or "").strip(),
-                str(response.get("detected_description") or "").strip(),
-                analysis,
-            ]
-            search_text = " ".join(p for p in search_parts if p)
+        # --- Cost recommendation ∥ Pinecone (after Phase 1; does not wait for zxing) ---
+        # COST_RECOMMENDATION_ENABLED=false → skip entirely (existing latency / fields null).
+        cost_pool: ThreadPoolExecutor | None = None
+        fut_cost = None
+        t_cost_pinecone_start = time.perf_counter()
+        if config.cost_recommendation_enabled():
+            usage_for_cost = get_request_usage()
+            detected_for_cost = str(response.get("detectedAsset") or "")
+            analysis_for_cost = str(response.get("imageAnalysis") or "")
+
+            def _cost_job() -> CostRecommendation:
+                bind_request_usage(usage_for_cost)
+                return run_cost_recommendation(
+                    model=text_model or model,
+                    detected_asset=detected_for_cost,
+                    image_analysis=analysis_for_cost,
+                    request_id=request_id,
+                )
+
+            cost_pool = ThreadPoolExecutor(max_workers=1)
+            fut_cost = cost_pool.submit(_cost_job)
             logger.step(
-                "pinecone_query_prep",
-                search_text_preview=search_text[:300],
-                search_text_len=len(search_text),
-                filters={
-                    "customerid": req.customerid,
-                    "categoryid": req.categoryid,
-                    "assetclassid": req.assetclassid,
-                },
-                top_k=config.PINECONE_TOP_K,
+                "cost_recommendation_start",
+                parallel_with="pinecone",
+                market=config.cost_market(),
+                currency=config.cost_currency(),
             )
-            candidates, embed_ms, query_ms = query_pinecone_masterdata(
-                search_text,
-                req.customerid,
-                req.categoryid,
-                asset_class_id=req.assetclassid,
-                request_id=request_id,
+        else:
+            logger.step(
+                "cost_recommendation",
+                skipped=True,
+                reason="COST_RECOMMENDATION_ENABLED=false",
             )
-            pinecone_total_ms = round(embed_ms + query_ms, 2)
-            timings["pinecone_embed"] = round(embed_ms, 2)
-            timings["pinecone_query"] = round(query_ms, 2)
-            timings["pinecone_lookup"] = pinecone_total_ms
 
-            detected_asset = str(response.get("detectedAsset") or "").strip()
-            detected_description = str(response.get("detected_description") or "").strip()
-            vision_text = join_vision_texts(detected_asset, detected_description, analysis)
-            pre_filter_hits = len(candidates)
-            candidates = filter_pinecone_candidates_by_vision(
-                candidates,
-                vision_text,
-                label_text=detected_asset or None,
-            )
-            cand_summary = [
-                {
-                    "category": c.get("category") or c.get("categoryname"),
-                    "subcategory": c.get("subcategory"),
-                    "makemodel": c.get("makemodel"),
-                    "model": c.get("model"),
-                    "score": round(float(c.get("_score") or 0), 4),
-                }
-                for c in candidates
-            ]
-            log_detail: dict[str, Any] = {
-                "latency_ms": pinecone_total_ms,
-                "embed_ms": round(embed_ms, 2),
-                "query_ms": round(query_ms, 2),
-                "hits": pre_filter_hits,
-                "hits_after_type_filter": len(candidates),
-            }
-            if config.log_candidates():
-                log_detail["candidates"] = cand_summary
-            logger.step("pinecone_query", **log_detail)
-
-            if not candidates:
-                logger.step("pinecone_select", result="null", reason="no_hits")
+        # --- Pinecone (does not wait for zxing or cost) ---
+        try:
+            if not config.include_pinecone_lookup():
+                logger.step("pinecone_query", skipped=True, reason="INCLUDE_PINECONE_LOOKUP=false")
             else:
-                t0 = time.perf_counter()
-                selection_prompt = build_pinecone_selection_prompt(
-                    detected_asset=detected_asset,
-                    detected_description=detected_description,
-                    candidate_summary=json.dumps(cand_summary, separators=(",", ":")),
+                analysis = truncate_for_phase2(
+                    str(response.get("imageAnalysis") or ""),
+                    config.phase2_image_analysis_max_chars(),
                 )
-                selection = call_llm_with_retry(
-                    text_model or model,
-                    selection_prompt,
-                    images=None,
-                    max_tokens=350,
-                    response_mime_type="application/json",
-                    usage_label="pinecone_selection",
+                search_parts = [
+                    str(response.get("detectedAsset") or "").strip(),
+                    str(response.get("detected_description") or "").strip(),
+                    analysis,
+                ]
+                search_text = " ".join(p for p in search_parts if p)
+                logger.step(
+                    "pinecone_query_prep",
+                    search_text_preview=search_text[:300],
+                    search_text_len=len(search_text),
+                    filters={
+                        "customerid": req.customerid,
+                        "categoryid": req.categoryid,
+                        "assetclassid": req.assetclassid,
+                    },
+                    top_k=config.PINECONE_TOP_K,
                 )
-                sel_ms = round((time.perf_counter() - t0) * 1000, 2)
-                timings["pinecone_select"] = sel_ms
-                if selection.get("error"):
-                    logger.step("pinecone_select", latency_ms=sel_ms, error=selection.get("error"))
+                candidates, embed_ms, query_ms = query_pinecone_masterdata(
+                    search_text,
+                    req.customerid,
+                    req.categoryid,
+                    asset_class_id=req.assetclassid,
+                    request_id=request_id,
+                )
+                pinecone_total_ms = round(embed_ms + query_ms, 2)
+                timings["pinecone_embed"] = round(embed_ms, 2)
+                timings["pinecone_query"] = round(query_ms, 2)
+                timings["pinecone_lookup"] = pinecone_total_ms
+
+                detected_asset = str(response.get("detectedAsset") or "").strip()
+                detected_description = str(response.get("detected_description") or "").strip()
+                vision_text = join_vision_texts(detected_asset, detected_description, analysis)
+                pre_filter_hits = len(candidates)
+                candidates = filter_pinecone_candidates_by_vision(
+                    candidates,
+                    vision_text,
+                    label_text=detected_asset or None,
+                )
+                cand_summary = [
+                    {
+                        "category": c.get("category") or c.get("categoryname"),
+                        "subcategory": c.get("subcategory"),
+                        "makemodel": c.get("makemodel"),
+                        "model": c.get("model"),
+                        "score": round(float(c.get("_score") or 0), 4),
+                    }
+                    for c in candidates
+                ]
+                log_detail: dict[str, Any] = {
+                    "latency_ms": pinecone_total_ms,
+                    "embed_ms": round(embed_ms, 2),
+                    "query_ms": round(query_ms, 2),
+                    "hits": pre_filter_hits,
+                    "hits_after_type_filter": len(candidates),
+                }
+                if config.log_candidates():
+                    log_detail["candidates"] = cand_summary
+                logger.step("pinecone_query", **log_detail)
+
+                if not candidates:
+                    logger.step("pinecone_select", result="null", reason="no_hits")
                 else:
-                    blank_mm = makemodel_is_blank(selection.get("recommendedmakemodel"))
-                    # Hierarchy: null subcategory → null both; blank/unjoinable makemodel → keep sub
-                    if not str(selection.get("recommendedsubcategory") or "").strip():
-                        pick = None
-                        ids = ids_from_candidate(None)
-                    else:
-                        pick = candidate_for_pick(candidates, selection)
-                        if pick is None and not blank_mm:
-                            # Claimed makemodel not in filtered list — keep subcategory, drop mm
-                            pick = candidate_for_pick(
-                                candidates,
-                                {**selection, "recommendedmakemodel": None},
-                            )
-                            blank_mm = True
-                        ids = ids_from_candidate(pick, clear_makemodel=blank_mm)
-                    _apply_masterdata_join(response, req, ids)
-                    logger.step(
-                        "pinecone_select",
-                        latency_ms=sel_ms,
-                        selection={
-                            "recommendedcategory": selection.get("recommendedcategory"),
-                            "recommendedsubcategory": selection.get("recommendedsubcategory"),
-                            "recommendedmakemodel": selection.get("recommendedmakemodel"),
-                        },
-                        joined_ids=ids,
-                        pick_found=bool(pick),
-                        makemodel_cleared=blank_mm,
+                    t0 = time.perf_counter()
+                    selection_prompt = build_pinecone_selection_prompt(
+                        detected_asset=detected_asset,
+                        detected_description=detected_description,
+                        candidate_summary=json.dumps(cand_summary, separators=(",", ":")),
                     )
+                    selection = call_llm_with_retry(
+                        text_model or model,
+                        selection_prompt,
+                        images=None,
+                        max_tokens=350,
+                        response_mime_type="application/json",
+                        usage_label="pinecone_selection",
+                    )
+                    sel_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    timings["pinecone_select"] = sel_ms
+                    if selection.get("error"):
+                        logger.step("pinecone_select", latency_ms=sel_ms, error=selection.get("error"))
+                    else:
+                        blank_mm = makemodel_is_blank(selection.get("recommendedmakemodel"))
+                        # Hierarchy: null subcategory → null both; blank/unjoinable makemodel → keep sub
+                        if not str(selection.get("recommendedsubcategory") or "").strip():
+                            pick = None
+                            ids = ids_from_candidate(None)
+                        else:
+                            pick = candidate_for_pick(candidates, selection)
+                            if pick is None and not blank_mm:
+                                # Claimed makemodel not in filtered list — keep subcategory, drop mm
+                                pick = candidate_for_pick(
+                                    candidates,
+                                    {**selection, "recommendedmakemodel": None},
+                                )
+                                blank_mm = True
+                            ids = ids_from_candidate(pick, clear_makemodel=blank_mm)
+                        _apply_masterdata_join(response, req, ids)
+                        logger.step(
+                            "pinecone_select",
+                            latency_ms=sel_ms,
+                            selection={
+                                "recommendedcategory": selection.get("recommendedcategory"),
+                                "recommendedsubcategory": selection.get("recommendedsubcategory"),
+                                "recommendedmakemodel": selection.get("recommendedmakemodel"),
+                            },
+                            joined_ids=ids,
+                            pick_found=bool(pick),
+                            makemodel_cleared=blank_mm,
+                        )
+        finally:
+            # Soft-join cost: never raise into the main path; leave fields null on failure.
+            if fut_cost is not None:
+                try:
+                    cost_result = fut_cost.result()
+                except Exception as exc:
+                    cost_result = CostRecommendation(error=str(exc))
+                timings["cost_recommendation"] = round(cost_result.timing_ms, 2)
+                timings["cost_pinecone_wall"] = round(
+                    (time.perf_counter() - t_cost_pinecone_start) * 1000, 2
+                )
+                if cost_result.error:
+                    logger.step(
+                        "cost_recommendation",
+                        latency_ms=cost_result.timing_ms,
+                        error=cost_result.error,
+                        parallel_with="pinecone",
+                    )
+                else:
+                    response.update(cost_result.as_response_fields())
+                    logger.step(
+                        "cost_recommendation",
+                        latency_ms=cost_result.timing_ms,
+                        parallel_with="pinecone",
+                        cost_lower_bound=cost_result.cost_lower_bound,
+                        cost_upper_bound=cost_result.cost_upper_bound,
+                        cost_range=cost_result.cost_range,
+                        currency=cost_result.currency,
+                        identified_model=cost_result.identified_model,
+                        valuation_confidence=cost_result.valuation_confidence,
+                    )
+            if cost_pool is not None:
+                cost_pool.shutdown(wait=False)
 
         # Join zxing (started before Phase 1); merge prefers zxing on hit — same business rule.
         if fut_zxing is not None:
@@ -523,11 +596,16 @@ def _run_additional_asset_inner(
                 timings["zxing_phase1_pinecone_wall"] = wall_ms
             else:
                 wall_ms = None
+            parallel_label = (
+                "unified_phase1_then_pinecone_and_cost"
+                if config.cost_recommendation_enabled()
+                else "unified_phase1_then_pinecone"
+            )
             logger.step(
                 "zxing",
                 latency_ms=zxing_ms,
                 mode=zxing_mode,
-                parallel_with="unified_phase1_then_pinecone",
+                parallel_with=parallel_label,
                 wall_ms=wall_ms,
                 codes=[
                     {
@@ -574,6 +652,9 @@ def _run_additional_asset_inner(
                 "categoryname",
                 "subcategoryname",
                 "makemodel",
+                "cost_lower_bound",
+                "cost_upper_bound",
+                "predicted_cost",
             )
         },
     )

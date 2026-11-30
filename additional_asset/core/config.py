@@ -140,6 +140,29 @@ def phase2_image_analysis_max_chars() -> int:
     return _int("PHASE2_IMAGE_ANALYSIS_MAX_CHARS", 350)
 
 
+# --- Cost recommendation (parallel with Pinecone after Phase 1; default off) ---
+def cost_recommendation_enabled() -> bool:
+    """When true: text-only cost LLM after Phase 1, overlapped with Pinecone.
+
+    When false (default): no cost call; cost response fields stay null.
+    Does not change Phase 1 / tag / Pinecone behaviour.
+    """
+    return _bool("COST_RECOMMENDATION_ENABLED", "false")
+
+
+def cost_currency() -> str:
+    return (os.getenv("COST_CURRENCY", "INR").strip().upper() or "INR")
+
+
+def cost_market() -> str:
+    return (os.getenv("COST_MARKET", "India").strip() or "India")
+
+
+def cost_call_max_tokens() -> int:
+    """Dedicated cost call budget (validation docs §7.6 uses 1400)."""
+    return _int("COST_CALL_MAX_TOKENS", 1400)
+
+
 # --- Pinecone ---
 def include_pinecone_lookup() -> bool:
     return _bool("INCLUDE_PINECONE_LOOKUP", "true")

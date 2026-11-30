@@ -2,6 +2,8 @@
 
 Independent **FastAPI** service that generates asset fields from two photos, then **fetches** category / subcategory / make-model (and related ids/names) from **Pinecone**. It never invents master-data rows — classification fields come from the best-fit Pinecone candidate (or stay null).
 
+Optional **cost recommendation** (`COST_RECOMMENDATION_ENABLED`) estimates a new corporate buying price range (L–U) from Phase 1 identity. It is **off by default**, runs as a **separate text-only LLM call in parallel with Pinecone** (not inside unified Phase 1), and soft-fails so catalogue/tag results still return.
+
 Same pipeline and `additional_asset/` package as the Azure Functions sibling; only the HTTP entrypoint is FastAPI (`main.py`).
 
 | | |
@@ -26,13 +28,14 @@ Same pipeline and `additional_asset/` package as the Azure Functions sibling; on
    - `PHASE1_CONTENT_ROUTE_ENABLED=false` (legacy):
      - `BLIND_VIEW_ENABLED=true` (default): blind view ×2 → slot swap
      - `BLIND_VIEW_ENABLED=false`: skip blind view; upload slot order
-5. **Parallel after route:** **zxing ∥ (Phase 1 → Pinecone)** — Pinecone waits only on Phase 1, not zxing. Same merge rule: zxing hit replaces LLM barcode.
-6. Phase 1 Gemini call: analysis, name, description, condition, tag (vision)
-7. Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (always filter by `customerid`; optional category/asset-class filters)
-8. Selection LLM → Python joins ids/names from the chosen candidate row
-9. Join zxing + `merge_tag_fields` (zxing preferred on hit)
-10. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
-11. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
+5. **Parallel after route:** **zxing ∥ (Phase 1 → Pinecone [∥ cost])** — Pinecone (and cost, when enabled) wait only on Phase 1, not zxing. Same merge rule: zxing hit replaces LLM barcode.
+6. Phase 1 Gemini call: analysis, name, description, condition, tag (vision) — **no cost fields in this call**
+7. After Phase 1 (overlapped):
+   - Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (filter by `customerid`; optional category/asset-class filters) → selection LLM → join ids/names
+   - Cost recommendation when `COST_RECOMMENDATION_ENABLED=true`: text-only Gemini using Phase 1 `detectedAsset` + truncated `imageAnalysis` → market L–U (soft-fail → nulls)
+8. Join zxing + `merge_tag_fields` (zxing preferred on hit)
+9. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
+10. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
 
 Clients should allow **≥ 120 s** for a full analyze request.
 
@@ -72,7 +75,45 @@ Base prefix: `/api`.
 | `500` | Unhandled server error |
 
 **Response keys (external):**  
-`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, `CostRecommendation`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+
+`CostRecommendation` is **always** present. When cost is disabled or soft-fails, every nested field is `null`.
+
+```json
+"CostRecommendation": {
+  "CostLowerBound": null,
+  "CostUpperBound": null,
+  "PredictedCost": null,
+  "CostRange": null,
+  "Currency": null,
+  "IdentifiedModel": null,
+  "AssetClass": null,
+  "ValuationConfidence": null,
+  "CostReasoning": null,
+  "ModelReleaseYear": null,
+  "ModelEndYear": null
+}
+```
+
+When `COST_RECOMMENDATION_ENABLED=true` and the call succeeds, bounds are filled (example):
+
+```json
+"CostRecommendation": {
+  "CostLowerBound": 45000.0,
+  "CostUpperBound": 72000.0,
+  "PredictedCost": 58500.0,
+  "CostRange": "45000-72000",
+  "Currency": "INR",
+  "IdentifiedModel": "ASUS Vivobook S",
+  "AssetClass": "laptop",
+  "ValuationConfidence": 0.82,
+  "CostReasoning": "India new corporate buying range for this consumer laptop line.",
+  "ModelReleaseYear": 2023,
+  "ModelEndYear": null
+}
+```
+
+Timings may include `cost_recommendation` and `cost_pinecone_wall` (wall clock of the overlapped Pinecone + cost window). `llm_usage.by_phase.cost_recommendation` appears only when the cost call ran.
 
 ### `GET /api/health`
 
@@ -83,6 +124,9 @@ Base prefix: `/api`.
   "model_active": "...",
   "text_model": "...",
   "pinecone_lookup": true,
+  "cost_recommendation": false,
+  "cost_currency": "INR",
+  "cost_market": "India",
   "pixel_gate": true,
   "phase1_content_route": false,
   "blind_view": true,
@@ -168,6 +212,10 @@ CORS defaults to `*` (`CORS_ALLOW_ORIGINS`).
 | `PINECONE_TOP_K` | `10` | Candidate count |
 | `PINECONE_ASSET_CLASS_SCOPE_ENABLED` | `true` | Apply `AssetClassId` filter when provided |
 | `PINECONE_CATEGORY_SCOPE_ENABLED` | `true` | Retained for compatibility |
+| `COST_RECOMMENDATION_ENABLED` | `false` | Off = no cost LLM; on = text-only cost ∥ Pinecone after Phase 1 |
+| `COST_CURRENCY` | `INR` | Currency code returned / priced in |
+| `COST_MARKET` | `India` | Pricing market label in the cost prompt |
+| `COST_CALL_MAX_TOKENS` | `1400` | Dedicated cost-call output budget (not shared with Phase 1) |
 | `BARCODE_DECODE_ENABLED` | `true` | zxing path on/off |
 | `ADDITIONAL_ASSET_ACCEPT_MULTIPART` | `true` | Hard-disable multipart |
 | `ADDITIONAL_ASSET_ACCEPT_JSON` | `true` | Hard-disable JSON |
@@ -177,7 +225,16 @@ CORS defaults to `*` (`CORS_ALLOW_ORIGINS`).
 | `DEBUG_LOG_DIR` | `debug` | Directory for per-request debug logs |
 | `CORS_ALLOW_ORIGINS` | `*` | Comma-separated origins, or `*` |
 
-See `.env.example` for a ready template. **Never commit `.env`.**
+See `.env.example` for a ready template; cost flags also live in local `.env`. **Never commit `.env`.**
+
+### Cost recommendation (toggle)
+
+| Value | Behaviour |
+|-------|-----------|
+| `COST_RECOMMENDATION_ENABLED=false` | Existing latency; `CostRecommendation` all null; debug logs `skipped` |
+| `COST_RECOMMENDATION_ENABLED=true` | After Phase 1, cost runs **in parallel with Pinecone**; restart Uvicorn after changing `.env` |
+
+Cost failures never fail the HTTP request (soft-fail → null cost fields). Phase 1 identity/tag/condition prompts are unchanged.
 
 ---
 
@@ -187,14 +244,15 @@ See `.env.example` for a ready template. **Never commit `.env`.**
 main.py                 # FastAPI routes: /api/additional_asset, /api/health
 requirements.txt        # production deps
 .env.example            # env template (commit this)
-.env                    # secrets (gitignored)
-.gitignore
+.env                    # secrets + local flags (gitignored)
+.gitignore              # ignores .env, debug/, .venv/, caches
 README.md
 
-additional_asset/       # business logic (pipeline, Gemini, Pinecone, prompts)
+additional_asset/       # business logic (pipeline, Gemini, Pinecone, cost, prompts)
   core/                 # config, models
-  prompts/md/           # REQUIRED at runtime — ship with the deploy
-  services/
+  prompts/              # builders + cost_recommend.py
+  prompts/md/           # REQUIRED at runtime — ship with the deploy (incl. cost_*.md)
+  services/             # pipeline, pinecone, cost_recommend_service, …
   utils/
 
 debug/                  # local step-log mirrors (gitignored)

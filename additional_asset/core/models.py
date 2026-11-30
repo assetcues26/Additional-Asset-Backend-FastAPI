@@ -24,6 +24,7 @@ class StepLog:
 
 
 # Internal pipeline keys (LLM / join). Mapped to PascalCase at HTTP boundary.
+# Cost keys are always present (null when COST_RECOMMENDATION_ENABLED=false or soft-fail).
 RESPONSE_KEYS = (
     "imageAnalysis",
     "detectedAsset",
@@ -41,6 +42,17 @@ RESPONSE_KEYS = (
     "subcategoryname",
     "makemodelid",
     "makemodel",
+    "cost_lower_bound",
+    "cost_upper_bound",
+    "predicted_cost",
+    "cost_range",
+    "cost_currency",
+    "cost_identified_model",
+    "cost_asset_class",
+    "valuation_confidence",
+    "cost_reasoning",
+    "model_release_year",
+    "model_end_year",
     "request_id",
     "llm_provider",
     "timings_ms",
@@ -82,6 +94,19 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
             "decodedtagnumber": internal.get("decodedtagnumber"),
             "detectedtagnumber": internal.get("detectedtagnumber"),
             "tagnumbersource": internal.get("tagnumbersource"),
+        },
+        "CostRecommendation": {
+            "CostLowerBound": internal.get("cost_lower_bound"),
+            "CostUpperBound": internal.get("cost_upper_bound"),
+            "PredictedCost": internal.get("predicted_cost"),
+            "CostRange": internal.get("cost_range"),
+            "Currency": internal.get("cost_currency"),
+            "IdentifiedModel": internal.get("cost_identified_model"),
+            "AssetClass": internal.get("cost_asset_class"),
+            "ValuationConfidence": internal.get("valuation_confidence"),
+            "CostReasoning": internal.get("cost_reasoning"),
+            "ModelReleaseYear": internal.get("model_release_year"),
+            "ModelEndYear": internal.get("model_end_year"),
         },
         "request_id": internal.get("request_id"),
         "llm_provider": internal.get("llm_provider"),
