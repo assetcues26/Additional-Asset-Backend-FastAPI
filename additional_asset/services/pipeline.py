@@ -10,6 +10,7 @@ from typing import Any
 from additional_asset.core import config
 from additional_asset.core.models import AdditionalAssetRequest, empty_response
 from additional_asset.prompts.builders import (
+    build_field_extraction_phase1_section,
     build_pinecone_selection_prompt,
     build_unified_phase1_content_route_prompt,
     build_unified_phase1_prompt,
@@ -20,6 +21,12 @@ from additional_asset.services.condition_service import normalize_condition
 from additional_asset.services.cost_recommend_service import (
     CostRecommendation,
     run_cost_recommendation,
+)
+from additional_asset.services.field_extraction import (
+    PHASE1_EXTRA_TOKENS,
+    finalize_field_extraction,
+    reply_has_extraction_keys,
+    run_field_extraction_call,
 )
 from additional_asset.services.gemini_client import call_llm_with_retry, get_shared_models
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
@@ -96,6 +103,80 @@ def _apply_masterdata_join(
         response["categoryid"] = req.categoryid
     else:
         response["categoryid"] = ids.get("categoryid")
+
+
+def _apply_field_extraction(
+    response: dict[str, Any],
+    logger: StepLogger,
+    timings: dict[str, float],
+    *,
+    separate: bool,
+    fut_fx,
+    phase1: dict[str, Any],
+    llm_note: bool = False,
+) -> None:
+    """Fill suggested_serial_no / suggested_user_name / extraction_msg. Never raises.
+    On a failure the fields stay null, msg says to check manually, and the rest of the
+    response is untouched."""
+    reply: dict[str, Any] = {}
+    call_ms = None
+    wait_ms = None
+    error = None
+    notes: list[str] = []
+    try:
+        if separate:
+            if fut_fx is None:
+                return
+            t_wait = time.perf_counter()
+            reply, call_ms = fut_fx.result()  # option A: always wait for it
+            wait_ms = round((time.perf_counter() - t_wait) * 1000, 2)
+            timings["field_extraction"] = call_ms
+            timings["field_extraction_wait"] = wait_ms
+        else:
+            reply = phase1 or {}
+        failed = False
+        if reply.get("error"):
+            # Separate call failed after its retries.
+            error = reply.get("error")
+            reply = {}
+            failed = True
+        elif not separate and not reply_has_extraction_keys(reply):
+            # Phase 1 mode: Gemini left out all the extraction keys.
+            error = "phase1 reply has none of the extraction keys"
+            failed = True
+        # Gemini's own Phase 1 tag reading only (not zxing, not the merged response field).
+        fields, notes = finalize_field_extraction(
+            reply,
+            [(phase1 or {}).get("detectedtagnumber")],
+            failed=failed,
+            use_llm_note=llm_note,
+        )
+        response.update(fields)
+    except Exception as exc:
+        error = str(exc)
+        fields, notes = finalize_field_extraction({}, [], failed=True)
+        response.update(fields)
+
+    usage = get_request_usage()
+    logger.step(
+        "field_extraction",
+        latency_ms=call_ms,
+        wait_ms=wait_ms,
+        mode="separate" if separate else "phase1",
+        tokens=usage.by_phase().get("field_extraction") if (usage and separate) else None,
+        gemini_reply={
+            k: reply.get(k)
+            for k in ("serial_no", "serial_source", "user_names", "handwritten_names", "extraction_note")
+        },
+        llm_note=llm_note or None,
+        final={
+            "SuggestedSerialNo": response.get("suggested_serial_no"),
+            "SuggestedUserName": response.get("suggested_user_name"),
+            "msg": response.get("extraction_msg"),
+        },
+        notes=notes or None,
+        error=error,
+    )
 
 
 def run_additional_asset(req: AdditionalAssetRequest, request_id: str) -> dict[str, Any]:
@@ -186,6 +267,36 @@ def _run_additional_asset_inner(
     asset_orig_b64 = bytes_to_b64(req.asset_image_bytes)
     barcode_orig_b64 = bytes_to_b64(req.barcode_image_bytes)
 
+    # --- Serial number + employee name ---
+    # Switch off (default): the rules go into the Phase 1 prompt. Switch on: own small call with
+    # both photos, started now so it runs in parallel with everything below; joined at the end.
+    separate_fx = config.separate_field_extraction_enabled()
+    llm_note = config.llm_extraction_msg_enabled()
+    fx_pool: ThreadPoolExecutor | None = None
+    fut_fx = None
+    if separate_fx:
+        usage_for_fx = get_request_usage()
+        fx_images = [
+            {"mime_type": "image/jpeg", "data": asset_b64},
+            {"mime_type": "image/jpeg", "data": barcode_b64},
+        ]
+
+        def _field_extraction_job() -> tuple[dict[str, Any], float]:
+            bind_request_usage(usage_for_fx)
+            return run_field_extraction_call(model, fx_images, with_note=llm_note)
+
+        fx_pool = ThreadPoolExecutor(max_workers=1)
+        fut_fx = fx_pool.submit(_field_extraction_job)
+
+    # Same value as before when the switch is on; a little more reply room when the
+    # extraction rules are added to Phase 1.
+    phase1_max_tokens = compute_unified_max_tokens()
+    if not separate_fx:
+        phase1_max_tokens = min(
+            phase1_max_tokens + PHASE1_EXTRA_TOKENS,
+            config.gemini_max_output_tokens(),
+        )
+
     content_route = config.phase1_content_route_enabled()
 
     # Zxing runs in parallel with Phase 1 → Pinecone. Pinecone waits only on Phase 1.
@@ -219,6 +330,8 @@ def _run_additional_asset_inner(
             )
 
             prompt = build_unified_phase1_content_route_prompt()
+            if not separate_fx:
+                prompt += build_field_extraction_phase1_section(with_note=llm_note)
             images = [
                 {"mime_type": "image/jpeg", "data": asset_b64},
                 {"mime_type": "image/jpeg", "data": barcode_b64},
@@ -244,7 +357,7 @@ def _run_additional_asset_inner(
                     model,
                     prompt,
                     images=images,
-                    max_tokens=compute_unified_max_tokens(),
+                    max_tokens=phase1_max_tokens,
                     response_mime_type="application/json",
                     usage_label="unified_phase1",
                 )
@@ -350,6 +463,8 @@ def _run_additional_asset_inner(
                     "Image 1 is the asset upload slot. Image 2 is the barcode/tag upload slot. "
                     "Prefer Image 1 for asset analysis/condition and Image 2 for tag/barcode fields.\n"
                 )
+            if not separate_fx:
+                prompt += build_field_extraction_phase1_section(with_note=llm_note)
             images = [
                 {"mime_type": "image/jpeg", "data": routed_asset_b64},
                 {"mime_type": "image/jpeg", "data": routed_tag_b64},
@@ -358,7 +473,7 @@ def _run_additional_asset_inner(
                 model,
                 prompt,
                 images=images,
-                max_tokens=compute_unified_max_tokens(),
+                max_tokens=phase1_max_tokens,
                 response_mime_type="application/json",
                 usage_label="unified_phase1",
             )
@@ -624,9 +739,22 @@ def _run_additional_asset_inner(
         tag_fields = merge_tag_fields(phase1, decoded)
         response.update(tag_fields)
         logger.step("tag_merge", tag=tag_fields)
+
+        # After the tag merge, so a serial equal to the tag number can be dropped.
+        _apply_field_extraction(
+            response,
+            logger,
+            timings,
+            separate=separate_fx,
+            fut_fx=fut_fx,
+            phase1=phase1,
+            llm_note=llm_note,
+        )
     finally:
         if pool is not None:
             pool.shutdown(wait=False)
+        if fx_pool is not None:
+            fx_pool.shutdown(wait=False)
 
     # Always echo required customer; optional IDs already set by join or empty_response
     response["customerid"] = req.customerid
