@@ -55,6 +55,11 @@ RESPONSE_KEYS = (
     "cost_reasoning",
     "model_release_year",
     "model_end_year",
+    # Serial number / employee name read from the photos (null when nothing usable).
+    # extraction_msg is shown as "msg"; kept separate from validation's internal msg.
+    "suggested_serial_no",
+    "suggested_user_name",
+    "extraction_msg",
     "request_id",
     "llm_provider",
     "timings_ms",
@@ -112,6 +117,9 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
             "ModelReleaseYear": internal.get("model_release_year"),
             "ModelEndYear": internal.get("model_end_year"),
         },
+        "SuggestedSerialNo": internal.get("suggested_serial_no"),
+        "SuggestedUserName": internal.get("suggested_user_name"),
+        "msg": internal.get("extraction_msg"),
         "request_id": internal.get("request_id"),
         "llm_provider": internal.get("llm_provider"),
         "timings_ms": internal.get("timings_ms"),

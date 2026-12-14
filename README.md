@@ -75,7 +75,15 @@ Base prefix: `/api`.
 | `500` | Unhandled server error |
 
 **Response keys (external):**  
-`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, `CostRecommendation`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, `CostRecommendation`, `SuggestedSerialNo`, `SuggestedUserName`, `msg`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+
+**Serial number and employee name** (read from the photos, not verified):
+
+- `SuggestedSerialNo`: the maker's serial number of the tagged asset (label, nameplate, the asset's own screen, or a handwritten note on the asset, next to S/N, Serial No., Serial Number, Service Tag and similar). Never the tag number: a value equal to Gemini's own Phase 1 tag reading becomes `null` (zxing's decode is not used for this check).
+- `SuggestedUserName`: names in English letters from employee ID cards or badges, then names handwritten on a note or sticker on the asset, joined with `", "`. Printed "Allotted to" / "Issued to" labels, desk nameplates and names on screens, papers or visiting cards are ignored.
+- `msg`: specific sentences built by code from what Gemini reported (no extra tokens), or `null` when nothing needs checking (no names, one ID-card name, printed-label serial). Names first, then the serial, then "Please verify." Examples: "The ID card shows Ravi Kumar, but a handwritten note shows Anita Shah.", "Two ID cards were found: Ravi Kumar and Anita Shah.", "Employee name Anita Shah was read from a handwritten note.", "Handwritten notes show different names: A and B.", "Serial number 5CD1234ABC was read from a handwritten note.", "Serial number 5CD1234ABC was read from a screen."
+- With `LLM_EXTRACTION_MSG_ENABLED=true`, a due `msg` (handwritten, screen, several names) uses Gemini's own sentence (`extraction_note`, max 20 words) instead of the code sentences. Code still decides whether a `msg` appears, and falls back to the code sentences when the note is missing, too long, not plain English, or when code changed a value Gemini reported. The failure message below stays fixed.
+- Nothing found: all three are `null` (no `msg`). Extraction failed (the call failed after its retries, or with the switch off Phase 1's reply had none of the extraction keys): the fields are `null` and `msg` is "Serial number and employee name could not be read. Please check them manually." The rest of the response is not affected. With `SEPARATE_FIELD_EXTRACTION_ENABLED=false` (default) the rules are added to the Phase 1 prompt, so there is no extra call (their tokens are part of `llm_usage.by_phase.unified_phase1`). With `true` they come from one small extra Gemini call run in parallel with the main work (`timings_ms.field_extraction`, `timings_ms.field_extraction_wait`, `llm_usage.by_phase.field_extraction`).
 
 `CostRecommendation` is **always** present. When cost is disabled or soft-fails, every nested field is `null`.
 
@@ -200,6 +208,8 @@ CORS defaults to `*` (`CORS_ALLOW_ORIGINS`).
 | `BLANK_IMAGE_GATE_ENABLED` | `true` | Pixel gate on/off |
 | `PHASE1_CONTENT_ROUTE_ENABLED` | `false` | Content-route Phase 1 |
 | `BLIND_VIEW_ENABLED` | `true` | Legacy path; ignored when content-route is on |
+| `SEPARATE_FIELD_EXTRACTION_ENABLED` | `false` | Serial number + employee name: `false` = rules added to the Phase 1 prompt (no extra call); `true` = own small Gemini call in parallel (Phase 1 prompt unchanged) |
+| `LLM_EXTRACTION_MSG_ENABLED` | `false` | `msg` wording for the serial / employee name: `false` = specific sentences built by code (no extra tokens); `true` = Gemini's own short note (max 20 words), with the code sentences as fallback |
 | `CONDITION_DETAIL_LEVEL` | `minimal` | Condition prompt detail |
 | `PHASE2_IMAGE_ANALYSIS_MAX_CHARS` | `350` | Truncation into Pinecone search text |
 | `PROMPT_HOT_RELOAD` | `false` | Reload `.md` prompts each call (dev) |
