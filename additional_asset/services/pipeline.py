@@ -736,9 +736,10 @@ def _run_additional_asset_inner(
                 ],
             )
 
-        tag_fields = merge_tag_fields(phase1, decoded)
+        ignored_scans: list[dict[str, str]] = []
+        tag_fields = merge_tag_fields(phase1, decoded, ignored_scans)
         response.update(tag_fields)
-        logger.step("tag_merge", tag=tag_fields)
+        logger.step("tag_merge", tag=tag_fields, ignored_scans=ignored_scans or None)
 
         # After the tag merge, so a serial equal to the tag number can be dropped.
         _apply_field_extraction(

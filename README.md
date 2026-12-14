@@ -33,7 +33,7 @@ Same pipeline and `additional_asset/` package as the Azure Functions sibling; on
 7. After Phase 1 (overlapped):
    - Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (filter by `customerid`; optional category/asset-class filters) → selection LLM → join ids/names
    - Cost recommendation when `COST_RECOMMENDATION_ENABLED=true`: text-only Gemini using Phase 1 `detectedAsset` + truncated `imageAnalysis` → market L–U (soft-fail → nulls)
-8. Join zxing + `merge_tag_fields` (zxing preferred on hit)
+8. Join zxing + `merge_tag_fields` (zxing preferred on hit). With `IGNORE_MAKER_CODES=true`, a scanned value that Phase 1 listed in `detected_codes` as `serial` or `printed_number`, and never as `asset_tag`, is not used as the tag (a maker's product or serial barcode); the next scanned value, or Gemini's own tag reading, is used instead, and the ignored value is logged as `ignored_scans` in the `tag_merge` step.
 9. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
 10. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
 
@@ -227,6 +227,7 @@ CORS defaults to `*` (`CORS_ALLOW_ORIGINS`).
 | `COST_MARKET` | `India` | Pricing market label in the cost prompt |
 | `COST_CALL_MAX_TOKENS` | `1400` | Dedicated cost-call output budget (not shared with Phase 1) |
 | `BARCODE_DECODE_ENABLED` | `true` | zxing path on/off |
+| `IGNORE_MAKER_CODES` | `false` | Tag number: `false` = the first tag-like scanned (zxing) value is the tag; `true` = a scanned value that Phase 1 listed as `serial` or `printed_number`, and never as `asset_tag`, is ignored (no prompt change, no extra call) |
 | `ADDITIONAL_ASSET_ACCEPT_MULTIPART` | `true` | Hard-disable multipart |
 | `ADDITIONAL_ASSET_ACCEPT_JSON` | `true` | Hard-disable JSON |
 | `ADDITIONAL_ASSET_LOG_CANDIDATES` | `true` | Log Pinecone candidate list |

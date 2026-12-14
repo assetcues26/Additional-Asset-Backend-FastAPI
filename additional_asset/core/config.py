@@ -97,8 +97,8 @@ def log_level() -> str:
 
 
 def debug_log_to_file() -> bool:
-    """When true, mirror StepLogger lines to debug/<request_id>.jsonl."""
-    return _bool("DEBUG_LOG_TO_FILE", "true")
+    """When true, mirror StepLogger lines to debug/<request_id>.jsonl. Off by default."""
+    return _bool("DEBUG_LOG_TO_FILE", "false")
 
 
 def debug_log_dir() -> str:
@@ -151,6 +151,18 @@ def llm_extraction_msg_enabled() -> bool:
     sentences when the note is unusable. The "could not be read" failure msg stays fixed.
     """
     return _bool("LLM_EXTRACTION_MSG_ENABLED", "false")
+
+
+def ignore_maker_codes() -> bool:
+    """Whether a scanned (zxing) value can be refused as the tag number.
+
+    False (default): the first tag-like scanned value is the tag, whatever it is.
+    True: a scanned value that the Phase 1 photo call listed in detected_codes as "serial"
+    or "printed_number", and never as "asset_tag", is not used as the tag (a maker's product
+    or serial barcode). The next scanned value, or Gemini's own tag reading, is used instead.
+    No prompt change and no extra call either way.
+    """
+    return _bool("IGNORE_MAKER_CODES", "false")
 
 
 # --- Condition / phase2 ---
