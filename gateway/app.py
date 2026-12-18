@@ -13,11 +13,13 @@ Public routes (contracts unchanged from the standalone services):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request
@@ -269,6 +271,20 @@ async def readiness(request: Request) -> JSONResponse:
     )
 
 
+def _load_build_info() -> dict | None:
+    """BUILD_INFO.json from deploy/make_deploy_zip.py: which commit this deployment is. None in a checkout."""
+    try:
+        info = json.loads((Path(__file__).resolve().parent.parent / "BUILD_INFO.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    return {k: info.get(k) for k in ("commit", "branch", "dirty", "built_at")}
+
+
+BUILD_INFO = _load_build_info()
+
+
 @app.get("/api/health")
 async def health(request: Request) -> JSONResponse:
     results = dict(zip((s.key for s in SERVICES), await asyncio.gather(*(_probe(request, s) for s in SERVICES))))
@@ -288,6 +304,7 @@ async def health(request: Request) -> JSONResponse:
             "service": "asset-ai-gateway",
             "services": services_out,
             "preflight": preflight_out,
+            "build": BUILD_INFO,  # commit / branch / dirty / built_at of the deployed zip, or null
             "timestamp": datetime.now(timezone.utc).isoformat(),
         },
         headers=_cors_headers(request),

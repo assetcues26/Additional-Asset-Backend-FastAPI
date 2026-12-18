@@ -275,3 +275,263 @@ def ids_from_candidate(
         ids["model"] = None
         ids["modelid"] = None
     return ids
+
+
+def hierarchy_fallback_candidate(
+    candidates: list[dict],
+    selection: dict | None,
+) -> dict | None:
+    """Best master row for class/category/subcategory when make/model is missing.
+
+    Prefers a row whose category matches the selection; otherwise the highest-scoring
+    candidate (already vision-type filtered by the caller). Make/model on that row must
+    be cleared by the caller — do not adopt a wrong brand (e.g. Dell for HP Victus).
+    """
+    if not candidates:
+        return None
+    selection = selection or {}
+    cat = _norm_pinecone_value(selection.get("recommendedcategory"))
+    if cat:
+        for candidate in candidates:
+            if _norm_pinecone_value(
+                candidate.get("category") or candidate.get("categoryname")
+            ) == cat:
+                return candidate
+    ranked = sorted(
+        candidates,
+        key=lambda c: float(c.get("_score") or 0),
+        reverse=True,
+    )
+    return ranked[0] if ranked else None
+
+
+def _candidate_makemodel_text(candidate: dict) -> str:
+    return str(candidate.get("makemodel") or candidate.get("makemodelname") or "").strip()
+
+
+def _rows_for_subcategory(candidates: list[dict], subcategory: str) -> list[dict]:
+    sub = _norm_pinecone_value(subcategory)
+    if not sub:
+        return []
+    return [
+        c
+        for c in candidates
+        if _norm_pinecone_value(c.get("subcategory") or c.get("subcategoryname")) == sub
+    ]
+
+
+def _vision_mentions_makemodel(vision_text: str | None, makemodel: str) -> bool:
+    """True when vision identity clearly names this master makemodel (not a weak substring)."""
+    vision = _norm_pinecone_value(vision_text)
+    make = _norm_pinecone_value(makemodel)
+    if not vision or not make or make in _BLANK_MAKEMODEL:
+        return False
+    if make in vision:
+        return True
+    # Token overlap for multi-word makes ("dell latitude 5420" vs "dell laptop").
+    make_tokens = [t for t in make.replace("-", " ").split() if len(t) >= 3]
+    if not make_tokens:
+        return False
+    return all(t in vision for t in make_tokens)
+
+
+def consensus_makemodel_pick(
+    candidates: list[dict],
+    *,
+    subcategory: str,
+    vision_text: str | None = None,
+) -> tuple[dict | None, bool]:
+    """When the selector left makemodel blank, fill only a *clear* brand row.
+
+    Returns ``(pick, clear_model_only)``.
+
+    - One distinct non-blank makemodel under the subcategory → use highest-score row.
+    - Several makes → only if vision text names exactly one of those makes.
+    - Mixed junk under HP (keyboard / mouse / Envy / Testing) → no consensus → ``None``.
+    - ``clear_model_only`` is True when make is clear but model variants disagree
+      (e.g. MacBook grey vs black) so we keep make and null model.
+    """
+    rows = _rows_for_subcategory(candidates, subcategory)
+    if not rows:
+        return None, True
+
+    by_make: dict[str, list[dict]] = {}
+    for row in rows:
+        raw = _candidate_makemodel_text(row)
+        key = _norm_pinecone_value(raw)
+        if not key or key in _BLANK_MAKEMODEL:
+            continue
+        by_make.setdefault(key, []).append(row)
+    if not by_make:
+        return None, True
+
+    chosen_key: str | None = None
+    if len(by_make) == 1:
+        chosen_key = next(iter(by_make))
+    else:
+        vision_hits = [
+            key
+            for key, group in by_make.items()
+            if _vision_mentions_makemodel(vision_text, _candidate_makemodel_text(group[0]))
+        ]
+        if len(vision_hits) == 1:
+            chosen_key = vision_hits[0]
+        else:
+            # Dominant share among non-blank makes (need a real majority, not a noisy tie).
+            ranked_keys = sorted(
+                by_make.keys(),
+                key=lambda k: (
+                    len(by_make[k]),
+                    max(float(c.get("_score") or 0) for c in by_make[k]),
+                ),
+                reverse=True,
+            )
+            top_key = ranked_keys[0]
+            top_n = len(by_make[top_key])
+            total = sum(len(v) for v in by_make.values())
+            if top_n >= 2 and top_n / total >= 0.67:
+                chosen_key = top_key
+
+    if not chosen_key:
+        return None, True
+
+    group = sorted(
+        by_make[chosen_key],
+        key=lambda c: float(c.get("_score") or 0),
+        reverse=True,
+    )
+    pick = group[0]
+    models = {
+        _norm_pinecone_value(c.get("model"))
+        for c in group
+        if _norm_pinecone_value(c.get("model")) not in _BLANK_MAKEMODEL
+    }
+    clear_model_only = len(models) > 1
+    if not clear_model_only and models:
+        # Prefer the row whose model matches the single consensus model string.
+        only = next(iter(models))
+        for row in group:
+            if _norm_pinecone_value(row.get("model")) == only:
+                pick = row
+                break
+    return pick, clear_model_only
+
+
+def _apply_consensus_make(
+    candidates: list[dict],
+    selection_out: dict[str, Any],
+    *,
+    subcategory: str,
+    vision_text: str | None,
+    hierarchy_pick: dict | None,
+) -> tuple[dict | None, dict[str, Any], bool]:
+    """Try consensus fill; otherwise keep hierarchy with make cleared."""
+    consensus, clear_model_only = consensus_makemodel_pick(
+        candidates,
+        subcategory=subcategory,
+        vision_text=vision_text,
+    )
+    if consensus is not None:
+        ids = ids_from_candidate(consensus, clear_makemodel=False)
+        if clear_model_only:
+            ids["model"] = None
+            ids["modelid"] = None
+        selection_out["recommendedmakemodel"] = ids.get("makemodel")
+        selection_out["recommendedmodel"] = ids.get("model")
+        return consensus, ids, False
+
+    pick = hierarchy_pick
+    if pick is None:
+        pick = candidate_for_pick(
+            candidates,
+            {
+                **selection_out,
+                "recommendedsubcategory": subcategory,
+                "recommendedmakemodel": None,
+            },
+        )
+    ids = ids_from_candidate(pick, clear_makemodel=True)
+    selection_out["recommendedmakemodel"] = None
+    selection_out["recommendedmodel"] = None
+    return pick, ids, True
+
+
+def resolve_masterdata_selection(
+    candidates: list[dict],
+    selection: dict,
+    *,
+    vision_text: str | None = None,
+) -> tuple[dict | None, dict[str, Any], bool, dict[str, Any]]:
+    """Map selection LLM output to master ids without wiping hierarchy for missing make/model.
+
+    Returns ``(pick, ids, makemodel_cleared, selection_out)``.
+
+    - Subcategory present → normal ``candidate_for_pick``; unmatched make falls back to
+      subcategory-only, then **consensus make** when every (or vision-matched) row shares
+      one clear makemodel.
+    - Subcategory blank → keep hierarchy from a type/category-matching candidate; same
+      consensus fill when the recovered subcategory has a clear brand row.
+    """
+    selection_out = dict(selection or {})
+    blank_mm = makemodel_is_blank(selection_out.get("recommendedmakemodel"))
+    sub = str(selection_out.get("recommendedsubcategory") or "").strip()
+
+    if not sub:
+        pick = hierarchy_fallback_candidate(candidates, selection_out)
+        if pick is None:
+            return None, ids_from_candidate(None), True, selection_out
+        selection_out["recommendedcategory"] = (
+            selection_out.get("recommendedcategory")
+            or pick.get("category")
+            or pick.get("categoryname")
+        )
+        sub = str(pick.get("subcategory") or pick.get("subcategoryname") or "").strip()
+        selection_out["recommendedsubcategory"] = sub or None
+        if not sub:
+            ids = ids_from_candidate(pick, clear_makemodel=True)
+            selection_out["recommendedmakemodel"] = None
+            selection_out["recommendedmodel"] = None
+            return pick, ids, True, selection_out
+        pick, ids, cleared = _apply_consensus_make(
+            candidates,
+            selection_out,
+            subcategory=sub,
+            vision_text=vision_text,
+            hierarchy_pick=pick,
+        )
+        return pick, ids, cleared, selection_out
+
+    pick = candidate_for_pick(candidates, selection_out)
+    if pick is None and not blank_mm:
+        pick = candidate_for_pick(
+            candidates,
+            {**selection_out, "recommendedmakemodel": None},
+        )
+        blank_mm = True
+    if pick is None:
+        pick = hierarchy_fallback_candidate(candidates, selection_out)
+        blank_mm = True
+
+    if blank_mm:
+        if pick is not None and not str(selection_out.get("recommendedsubcategory") or "").strip():
+            selection_out["recommendedsubcategory"] = (
+                pick.get("subcategory") or pick.get("subcategoryname")
+            )
+            selection_out["recommendedcategory"] = (
+                selection_out.get("recommendedcategory")
+                or pick.get("category")
+                or pick.get("categoryname")
+            )
+            sub = str(selection_out.get("recommendedsubcategory") or "").strip()
+        pick, ids, cleared = _apply_consensus_make(
+            candidates,
+            selection_out,
+            subcategory=sub,
+            vision_text=vision_text,
+            hierarchy_pick=pick,
+        )
+        return pick, ids, cleared, selection_out
+
+    ids = ids_from_candidate(pick, clear_makemodel=False)
+    return pick, ids, False, selection_out
+

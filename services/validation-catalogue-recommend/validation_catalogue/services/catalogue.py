@@ -16,11 +16,10 @@ from additional_asset.core.models import AdditionalAssetRequest
 from additional_asset.prompts.builders import build_pinecone_selection_prompt
 from additional_asset.services.gemini_client import call_llm_with_retry
 from additional_asset.services.pinecone_service import (
-    candidate_for_pick,
     clear_top1_selection,
     ids_from_candidate,
-    makemodel_is_blank,
     query_pinecone_masterdata,
+    resolve_masterdata_selection,
 )
 from additional_asset.services.pipeline import _apply_masterdata_join
 from additional_asset.utils.helpers import truncate_for_phase2
@@ -28,6 +27,7 @@ from additional_asset.utils.logging_utils import StepLogger
 from additional_asset.utils.vision_type_filter import (
     filter_pinecone_candidates_by_vision,
     join_vision_texts,
+    should_refuse_master_selection,
 )
 
 
@@ -86,7 +86,12 @@ def build_pinecone_search_text(
         has_name = bool(user_asset_name.strip())
         has_desc = bool(user_description.strip())
         if has_name and has_desc:
-            parts = [user_asset_name.strip(), user_description.strip(), analysis]
+            parts = [
+                user_asset_name.strip(),
+                user_description.strip(),
+                str(response.get("detectedAsset") or "").strip(),
+                analysis,
+            ]
             mode = "identity_both_user"
         elif has_desc and not has_name:
             parts = [
@@ -210,15 +215,16 @@ def run_catalogue_phase(
     detected_description = str(response.get("detected_description") or "").strip()
     pre_filter_hits = len(candidates)
 
-    if not use_user_identity:
-        vision_text = join_vision_texts(detected_asset, detected_description, analysis)
-        candidates = filter_pinecone_candidates_by_vision(
-            candidates,
-            vision_text,
-            label_text=detected_asset or None,
-        )
-    else:
-        logger.step("vision_type_filter", skipped=True, reason="use_user_identity")
+    # Always drop type-conflicting masters — even on the identity path — so a Furniture
+    # CategoryId / desk name cannot recommend IT rows, and vice versa (QA Sub CAt 110).
+    vision_text = join_vision_texts(detected_asset, detected_description, analysis)
+    candidates = filter_pinecone_candidates_by_vision(
+        candidates,
+        vision_text,
+        label_text=detected_asset or None,
+    )
+    if use_user_identity:
+        logger.step("vision_type_filter", applied=True, reason="identity_path_still_filtered")
 
     cand_summary = [
         {
@@ -284,24 +290,43 @@ def run_catalogue_phase(
 
     response["recommendation_confidence"] = selection.get("recommendation_confidence")
     response["selection_reasoning"] = selection.get("selection_reasoning")
+
+    pick_vision_text = join_vision_texts(detected_asset, detected_description)
+    pick, ids, blank_mm, selection = resolve_masterdata_selection(
+        candidates,
+        selection,
+        vision_text=pick_vision_text or detected_asset or None,
+    )
+
+    # Refuse masters whose category/subcategory clearly conflicts with what the photos show,
+    # or placeholder subcategory labels like "Sub CAt 110".
+    refuse_reason = should_refuse_master_selection(
+        vision_text=vision_text or "",
+        category=selection.get("recommendedcategory"),
+        subcategory=selection.get("recommendedsubcategory"),
+        makemodel=selection.get("recommendedmakemodel"),
+        model=selection.get("recommendedmodel"),
+    )
+    if refuse_reason:
+        selection = {
+            "recommendedcategory": None,
+            "recommendedsubcategory": None,
+            "recommendedmakemodel": None,
+            "recommendedmodel": None,
+            "recommendation_confidence": None,
+            "selection_reasoning": f"cleared: {refuse_reason}",
+        }
+        pick = None
+        ids = ids_from_candidate(None)
+        blank_mm = True
+        logger.step("pinecone_select_cleared", reason=refuse_reason)
+
     response["recommendedcategory"] = selection.get("recommendedcategory")
     response["recommendedsubcategory"] = selection.get("recommendedsubcategory")
     response["recommendedmakemodel"] = selection.get("recommendedmakemodel")
     response["recommendedmodel"] = selection.get("recommendedmodel")
-
-    blank_mm = makemodel_is_blank(selection.get("recommendedmakemodel"))
-    if not str(selection.get("recommendedsubcategory") or "").strip():
-        pick = None
-        ids = ids_from_candidate(None)
-    else:
-        pick = candidate_for_pick(candidates, selection)
-        if pick is None and not blank_mm:
-            pick = candidate_for_pick(
-                candidates,
-                {**selection, "recommendedmakemodel": None},
-            )
-            blank_mm = True
-        ids = ids_from_candidate(pick, clear_makemodel=blank_mm)
+    response["recommendation_confidence"] = selection.get("recommendation_confidence")
+    response["selection_reasoning"] = selection.get("selection_reasoning")
 
     _apply_masterdata_join(response, aa_req, ids)
     logger.step(
@@ -318,4 +343,5 @@ def run_catalogue_phase(
         pick_found=bool(pick),
         makemodel_cleared=blank_mm,
         pinecone_mode=mode,
+        refused=refuse_reason,
     )

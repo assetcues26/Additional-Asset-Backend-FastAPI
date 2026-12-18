@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
+
+from pydantic import TypeAdapter, ValidationError
+
+_BOOL = TypeAdapter(bool)
+_TAG_CHECK_KEYS = frozenset({"tagnumbercheck"})
 
 
 @dataclass
@@ -14,6 +19,49 @@ class AdditionalAssetRequest:
     categoryid: int | None = None
     assetclassid: int | None = None
     source: str = "multipart"  # multipart | json
+    # Optional TagNumberCheck. None = key not sent → keep legacy tag read + msg behaviour.
+    # True = tag logic on. False = skip tag decode/merge outputs and tag-verify messages.
+    tag_number_check: bool | None = None
+
+    @property
+    def run_tag_logic(self) -> bool:
+        """False only when the client explicitly sent TagNumberCheck=false."""
+        return self.tag_number_check is not False
+
+
+def parse_optional_tag_number_check(items: Iterable[tuple[Any, Any]]) -> bool | None:
+    """Read TagNumberCheck from request pairs. Absent → None; bad value → ValueError."""
+    found = None
+    saw = False
+    for key, value in items:
+        if not isinstance(key, str):
+            continue
+        compact = key.lower().replace("_", "").replace("-", "")
+        if compact in _TAG_CHECK_KEYS:
+            found = value
+            saw = True
+    if not saw:
+        return None
+    try:
+        return _BOOL.validate_python(found)
+    except ValidationError as exc:
+        raise ValueError(
+            f"tagnumbercheck must be a boolean, got: {found!r}"
+        ) from exc
+
+
+# Tag response fields cleared when TagNumberCheck is explicitly false.
+TAG_OUTPUT_KEYS: tuple[str, ...] = (
+    "decodedtagnumber",
+    "detectedtagnumber",
+    "tagnumbersource",
+    "barcodereadability",
+    "barcodeposition",
+    "tag_number_status",
+    "decodedtagnumbers",
+    "detectedtagnumbers",
+    "multiplebarcodesdetected",
+)
 
 
 @dataclass
@@ -101,10 +149,13 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "AssetClassId": internal.get("assetclassid"),
         "SubCategoryId": internal.get("subcategoryid"),
         "AssetCondition": internal.get("condition"),
+        "ImageReadability": internal.get("imageReadability"),
         "TagNumber": {
             "decodedtagnumber": internal.get("decodedtagnumber"),
             "detectedtagnumber": internal.get("detectedtagnumber"),
             "tagnumbersource": internal.get("tagnumbersource"),
+            "barcodereadability": internal.get("barcodereadability"),
+            "barcodeposition": internal.get("barcodeposition"),
         },
         "CostRecommendation": {
             "CostLowerBound": internal.get("cost_lower_bound"),
@@ -127,4 +178,15 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "timings_ms": internal.get("timings_ms"),
         "llm_usage": internal.get("llm_usage"),
         "error": internal.get("error"),
+        # Private msg hints (consumed by the integration formatter).
+        **(
+            {"_MsgTagCheck": internal["_msg_tag_check"]}
+            if "_msg_tag_check" in internal
+            else {}
+        ),
+        **(
+            {"_Recaptured": internal["_recaptured"]}
+            if internal.get("_recaptured")
+            else {}
+        ),
     }

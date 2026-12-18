@@ -13,9 +13,17 @@ from typing import Any
 from additional_asset.utils.logging_utils import StepLogger
 from additional_asset.utils import token_usage as aa_token_usage
 from asset_validator.utils import token_usage as val_token_usage
-from validation_catalogue.core.check_flags import COST, MAKEMODEL, NAME, TAG, apply_disabled_check_outputs
+from validation_catalogue.core.check_flags import (
+    CONDITION,
+    COST,
+    MAKEMODEL,
+    NAME,
+    TAG,
+    apply_disabled_check_outputs,
+)
 from validation_catalogue.core.config import should_run_cost_stage
 from validation_catalogue.core.models import ValidationCatalogueRequest, empty_response
+from validation_catalogue.services.single_photo import apply_single_photo_policy
 from validation_catalogue.services.stage_orchestrator import run_overlapped_stages
 
 
@@ -150,6 +158,13 @@ def _run_inner(
     run_tag = flags.is_enabled(TAG) and req.has_tag_number()
     run_cost = flags.is_enabled(COST) and should_run_cost_stage(user_cost=req.cost)
     run_catalogue = flags.is_enabled(MAKEMODEL)
+    # Hints for msg only (MSG-008 / MSG-011 / flag-gated MSG-012). Not public fields.
+    response["_msg_asset_photo"] = bool(req.asset_image_bytes)
+    response["_msg_barcode_photo"] = bool(req.barcode_image_bytes)
+    response["_msg_tag_check"] = bool(flags.is_enabled(TAG))
+    response["_msg_asset_side_check"] = any(
+        flags.is_enabled(c) for c in (NAME, MAKEMODEL, COST, CONDITION)
+    )
 
     logger.step(
         "entry",
@@ -210,6 +225,16 @@ def _run_inner(
         logger=logger,
         timings=timings,
     )
+    if ok:
+        # One photo sent: fail only the checks that need the missing photo, decided from the photo's content.
+        apply_single_photo_policy(
+            response,
+            flags,
+            asset_present=bool(req.asset_image_bytes),
+            barcode_present=bool(req.barcode_image_bytes),
+            run_tag=run_tag,
+            logger=logger,
+        )
     apply_disabled_check_outputs(response, flags)  # after every stage: enabled checks read some of these fields
     if not ok:
         response["error"] = err

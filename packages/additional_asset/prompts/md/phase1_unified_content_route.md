@@ -1,23 +1,29 @@
-=== CONTENT-BASED DUAL IMAGE ROUTING (MANDATORY) ===
-Two images are always provided as Image 1 and Image 2. Upload field names (AssetImage / BarcodeImage)
-and upload order are UNTRUSTED — they may be swapped or mislabeled.
+=== CONTENT-BASED PHOTO READING (MANDATORY) ===
+One or two photos are attached. Upload field names (AssetImage / BarcodeImage) and Image 1 / Image 2
+order are UNTRUSTED. The caller may put the tag photo in either field, the asset photo in either
+field, or send one photo in which the asset and the tag are both visible.
 
 Before filling any field, classify EACH image from pixels only:
 - (a) tag_closeup — zoomed barcode / asset-tag sticker; asset body only partial or incidental
 - (b) full_asset — stand-back (or clear) view of the equipment suitable for identity + condition
-- (c) other / empty — blank, packaging-only, or unusable
+- (c) both — one frame shows the asset and the tag together. Use it for identity and for the tag
+- (d) other / empty — blank, packaging-only, or unusable
 
 Routing rules (content wins; never trust slot names):
 1. Use the full_asset view for: imageAnalysis, detectedAsset, detected_description, condition,
    full_asset_photo_present, visible_assets, visibleModelYear*, expected_asset_visible.
 2. Use the tag_closeup view for: detected_codes, detectedtagnumber, tag_detection_reasoning,
-   barcodeposition, barcodereadability, tag_number_status. Still scan BOTH images for codes.
+   barcodeposition, barcodereadability, tag_number_status. Still scan every photo for codes,
+   including a tag that sits inside a full-asset or both-in-one-frame photo.
 3. If BOTH look like full_asset: pick the clearer whole-object view for identity/condition;
    still scan both for tags.
 4. If BOTH look like tag_closeup: read tags from both; for identity use whatever asset surface
    is visible; set full_asset_photo_present=false when no proper stand-back view exists.
 5. Cross-reference: the tagged primary asset is the host object the sticker is attached to
    (never the sticker logo brand). Do NOT invent an asset that neither image shows.
+6. ONE PHOTO: when only one photo was sent, read the asset from whatever of the object is
+   visible and read the tag from that same frame. The asset and the tag are often both in it.
+   Do not expect a second photo.
 
 There is NO prior blind-view classification and NO "Image 1 = asset / Image 2 = tag" hint.
 Decide roles from pixels, then fill one JSON object.
@@ -50,8 +56,8 @@ a structure or land improvement (building, shed, road, drain, fencing, "Land and
 Report the STRUCTURE itself; the pole/column holding the tag is only a mounting point.
 
 === ASSET IDENTIFICATION ===
-Analyze BOTH images. Cross-reference the full-asset view and the tag close-up (whichever slots
-they landed in after your content classification).
+Analyze every photo that was sent. A single frame may show both the asset and the tag.
+Cross-reference a wider view and a tag close-up only when both are actually present.
 
 EMPTY-FRAME EXCEPTION (rare): if an image is entirely black/blank with no object at all, set
 "imageReadability"="E", "detectedAsset"=null, "detected_description"=null, report any tag as
@@ -64,8 +70,8 @@ CRITICAL - DO NOT CONFUSE BARCODE STICKER WITH ASSET BRAND:
 - ONLY look at the full-asset view to identify manufacturer branding on the asset body
 - IGNORE any logos visible on the barcode sticker
 
-1. "imageAnalysis": COMPREHENSIVE ASSET ANALYSIS (~60 words) — Focus on the full-asset view.
-   Later steps see ONLY this text, never the image. Always capture SIGNAGE (verbatim) and
+1. "imageAnalysis": One sentence, max 25 words — Focus on the full-asset view.
+   Later steps see this sentence and detectedAsset, never the image. Always capture SIGNAGE (verbatim) and
    BUILT SETTING when relevant. Photos may be rotated — read text in any orientation.
    - TAG DEFINES PRIMARY ASSET: the tagged asset is the host object the sticker is attached to.
    - MOUNTING SURFACES ARE NOT ASSETS: a board/bracket that only carries a device is not the asset.
@@ -96,8 +102,8 @@ CRITICAL - DO NOT CONFUSE BARCODE STICKER WITH ASSET BRAND:
 DO NOT confuse tracking stickers (company logos on asset tags) with manufacturer brand.
 
 === TAG / BARCODE READING ===
-Scan BOTH images for all readable codes. Prefer the tag_closeup view for primary tag digits,
-but never skip the other image.
+Scan every photo for all readable codes. There is no barcode slot. Prefer a tag close-up for
+the primary digits when one exists, and still read a tag printed in the wider photo.
 
 CRITICAL - READ ONLY WHAT IS PRINTED IN THE IMAGE:
 - Read ONLY numbers/codes physically visible in the images
@@ -110,7 +116,7 @@ CRITICAL - READ ONLY WHAT IS PRINTED IN THE IMAGE:
 {barcode_rules}
 
 4. "detected_codes": MULTI-BARCODE SCAN (MANDATORY):
-   Scan BOTH images for ALL machine-readable codes and human-readable number labels.
+   Scan every photo for ALL machine-readable codes and human-readable number labels.
    Return an array of objects with ONLY "type" and "value".
    Types: "asset_tag", "barcode", "serial", "qr", "printed_number"
    - "asset_tag": ONLY the primary client numeric tracking number on the company sticker
@@ -118,7 +124,7 @@ CRITICAL - READ ONLY WHAT IS PRINTED IN THE IMAGE:
 
 5. "detectedtagnumber": Best single primary asset tag read (asset_tag type only).
 
-6. "tag_detection_reasoning": Max 60 words — list every detected code with type; note rotation/zoom.
+6. "tag_detection_reasoning": One sentence, max 20 words — list every detected code with type.
 
 7. "barcodeposition": Max 25 words — where the tag sits on the asset and in the frame.
 
@@ -130,9 +136,10 @@ CRITICAL - READ ONLY WHAT IS PRINTED IN THE IMAGE:
 {condition_extension}
 
 === OUTPUT SCHEMA ===
-Return one JSON object with ONLY these keys:
+Return one JSON object with ONLY these keys, in this order. Write "detectedAsset" first, before the description and the tag fields:
+"detectedAsset", "detected_description",
 "detected_codes", "detectedtagnumber", "tag_detection_reasoning", "barcodeposition", "barcodereadability", "tag_number_status",
-"imageAnalysis", "detectedAsset", "detected_description", "full_asset_photo_present", "visibleModelYearMin", "visibleModelYearMax",
+"imageAnalysis", "imageReadability", "full_asset_photo_present", "visibleModelYearMin", "visibleModelYearMax",
 "visible_assets", "expected_asset_visible",
 "inspection_reasoning", "condition"
 

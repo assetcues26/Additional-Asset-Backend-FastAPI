@@ -11,10 +11,14 @@ service's .env not loaded, dummy keys and an unreachable OpenAI base URL: no req
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages"))
+from additional_asset.integration import SERVICE_VALIDATION, to_integration_response
 
 from tests.test_llm_providers import run
 
@@ -295,7 +299,14 @@ def test_all_flags_on_and_no_flags_give_exactly_the_previous_answer():
         got = res[name]
         assert got["status"] == 200, got
         # type-strict: 85000 and 85000.0 or True and 1 would compare equal as Python values
-        assert json.dumps(got["response"], sort_keys=True) == json.dumps(golden["response"], sort_keys=True), name
+        expected = to_integration_response(SERVICE_VALIDATION, golden["response"], http_status=200)
+        for volatile in ("request_id", "timings_ms", "llm_usage", "timestamp"):
+            expected.pop(volatile, None)
+        for echoed in ("tagnumber", "acquisitioncost", "taggingai", "tagnumbercheck",
+                       "assetnamedescriptionmatch", "assetmakemodelmatch",
+                       "acquisitiondatecostmatch", "assetcondition"):
+            got["response"].pop(echoed, None)
+        assert json.dumps(got["response"], sort_keys=True) == json.dumps(expected, sort_keys=True), name
         calls = {k: got[k] for k in ("label_list", "llm_requests", "pinecone_queries", "embeddings")}
         assert calls == golden["calls"], (name, calls)
 
@@ -321,38 +332,40 @@ def _check_combo(res: dict, combo: tuple, skipped_labels: set, catalogue: bool) 
     assert res["status"] == 200, res
     on = dict(zip(FLAGS, combo))
     body = res["response"]
+    for hidden in ("imageAnalysis", "predicted_cost", "model_end_year"):
+        assert hidden not in body
     assert not (skipped_labels & set(res["labels"])), res["labels"]
     assert (res["pinecone_queries"] > 0) == catalogue and (res["embeddings"] > 0) == catalogue
     if not on["TagNumberCheck"]:
-        assert body["DetectedTagNumberMatch"] is None and body["DetectedTagNumberMatchPercent"] is None
-        assert body["TagNumber"] == dict.fromkeys(("decodedtagnumber", "detectedtagnumber", "tagnumbersource",
-                                                  "barcodereadability", "barcodeposition"))
-        assert body["MatchingRan"]["tag"] is False
+        assert body["finaltagnumber"] is None and body["finaltagsource"] is None
+        assert "detectedtagnumber" not in body and "decodedtagnumber" not in body
+        assert body["barcodereadability"] is None
     else:
-        assert body["DetectedTagNumberMatch"] == "Y" and body["TagNumber"]["detectedtagnumber"] == "AT-0001"
+        assert body["finaltagnumber"] == "AT-0001"
     if not on["AssetNameDescriptionMatch"]:
-        assert body["NameDescriptionMatch"] is None and body["NameDescriptionReasoning"] is None
-        assert body["Description"] is None
+        assert body["namedescriptionmatch"] is None and body["reasoning"] is None
+        assert body["detected_description"] is None
     else:
-        assert body["NameDescriptionMatch"] == "Y"
+        assert body["namedescriptionmatch"] == "Y"
     if not on["AssetMakeModelMatch"]:
-        for key in ("RecommendedMakeModel", "RecommendedModel", "CategoryName", "SubCategoryName", "MakeModel",
-                    "Model", "ModelId", "MakeModelId", "SubCategoryId", "AssetClassName", "PineconeMode"):
+        for key in ("makemodel", "model", "categoryname", "subcategoryname",
+                    "modelid", "makemodelid", "subcategoryid", "assetclassname"):
             assert body[key] is None, key
+        assert "pinecone_mode" not in body
     else:
-        assert body["RecommendedMakeModel"] == "DELL" and body["PineconeMode"]
+        assert body["makemodel"] == "DELL" and "pinecone_mode" not in body
     if not on["AcquisitionDateCostMatch"]:
-        for key in ("CostCheck", "CostRange", "CostLowerBound", "CostUpperBound", "PredictedCost", "Currency",
-                    "AcquisitionDateValid", "ModelReleaseYear", "ModelEndYear"):
+        for key in ("cost_check", "cost_range", "cost_lower_bound", "cost_upper_bound", "currency",
+                    "acquisition_date_valid", "model_release_year"):
             assert body[key] is None, key
-        assert body["ManualReview"] is False and body["ManualReviewReasons"] == [] and body["Cost"] == 85000
+        assert body["manual_review"] is False and body["manual_review_reasons"] == [] and body["cost"] == 85000
     else:
-        assert body["CostCheck"] in ("PASS", "FAIL") and body["CostRange"]
+        assert body["cost_check"] in ("PASS", "manual review required") and body["cost_range"]
     if not on["AssetCondition"]:
-        assert body["AssetCondition"] is None
+        assert body["condition"] is None
     else:
-        assert body["AssetCondition"]["grade"] == "Good"
-    assert body["UserAssetName"] == "Dell Latitude laptop" and body["UserTagNumber"] == "AT-0001"  # echoes stay
+        assert body["condition"]["grade"] == "Good"
+    assert body["assetname"] == "Dell Latitude laptop" and body["tagnumber"] == "AT-0001"
 
 
 def test_cost_rules_read_the_declared_class_when_the_catalogue_is_off():
@@ -369,16 +382,19 @@ def test_cost_rules_read_the_declared_class_when_the_catalogue_is_off():
     land, no_class = res["land"]["response"], res["no_class"]["response"]
     assert res["land"]["pinecone_queries"] == 0 and "pinecone_selection" not in res["land"]["labels"]
     # Skip class: never judged on cost, no band.
-    assert land["CostCheck"] == "PASS" and land["ManualReview"] is False and land["CostRange"] is None
+    assert land["cost_check"] == "PASS" and land["manual_review"] is False and land["cost_range"] is None
     # Without the class the normal rule judges 50 lakh against the 0.6-1 lakh band: this route's soft review.
-    assert no_class["ManualReview"] is True and no_class["ManualReviewReasons"] == ["cost_check"]
-    assert no_class["CostRange"] == "40000-150000"
+    assert no_class["manual_review"] is True and no_class["manual_review_reasons"] == ["cost_check"]
+    assert no_class["cost_check"] == "manual review required"
+    assert no_class["cost_range"] == "40000-150000"
 
 
 def test_taggingai_false_echoes_without_photos_or_calls():
     res = _e2e("""
         out = {
-            "echo": send((0, 0, 0, 0, 0, 0), AssetImage=None, BarcodeImage=None),
+            "echo": send((0, 0, 0, 0, 0, 0), AssetImage=None, BarcodeImage=None,
+                         AssetId=1000001, AssetTaggingDetailID=2000001, CompanyId=101,
+                         ClassNumber="21000", RoomNumber="B-204"),
             "bad_photo_not_read": send((0, 0, 0, 0, 0, 0), AssetImage="not-base64!", BarcodeImage=None),
         }
         print(json.dumps(out))
@@ -386,15 +402,18 @@ def test_taggingai_false_echoes_without_photos_or_calls():
     for case in res.values():
         assert case["status"] == 200 and case["llm_requests"] == 0 and case["embeddings"] == 0 and case["pinecone_queries"] == 0
     body = res["echo"]["response"]
-    assert body["UserAssetName"] == "Dell Latitude laptop" and body["CustomerId"] == 7
-    assert body["Cost"] == 85000.0 and body["AcquisitionDate"] == "2022-01-18" and body["Currency"] is None
-    assert body["llm_provider"] is None and body["ManualReview"] is False and body["ManualReviewReasons"] == []
-    assert body["MatchingRan"] == {"name_description": False, "tag": False, "cost": False}
-    for key in ("NameDescriptionMatch", "DetectedTagNumberMatch", "CostCheck", "AssetCondition", "ImageAnalysis",
-                "DetectedAsset", "RecommendedMakeModel", "PineconeMode", "SuggestedSerialNo"):
+    assert body["assetname"] == "Dell Latitude laptop" and body["customerid"] == 7
+    assert body["assetid"] == 1000001 and body["assettaggingdetailid"] == 2000001
+    assert body["companyid"] == 101 and body["classnumber"] == "21000"
+    assert body["taggingai"] is False and body["roomnumber"] == "B-204"
+    assert "assetimage" not in body and "barcodeimage" not in body
+    assert body["barcodeposition"] == {"position": None}
+    assert body["cost"] == 85000.0 and body["acquisitiondate"] == "2022-01-18" and body["currency"] is None
+    assert "llm_provider" not in body and body["manual_review"] is False and body["manual_review_reasons"] == []
+    assert "imageAnalysis" not in body and "predicted_cost" not in body and "model_end_year" not in body
+    for key in ("namedescriptionmatch", "finaltagnumber", "cost_check", "condition",
+                "detectedAsset", "makemodel", "suggested_serial_no"):
         assert body[key] is None, key
-    assert body["TagNumber"] == dict.fromkeys(("decodedtagnumber", "detectedtagnumber", "tagnumbersource",
-                                              "barcodereadability", "barcodeposition"))
 
 
 def test_flag_errors_are_400s_before_any_work():
@@ -404,21 +423,25 @@ def test_flag_errors_are_400s_before_any_work():
             "no_check": send((1, 0, 0, 0, 0, 0)),
             "name_without_assetname": send((1, 0, 1, 0, 0, 0), AssetName=None),
             "cost_without_cost_or_date": send((1, 0, 0, 0, 1, 0), AcquisitionCost=None, AcquisitionDate=None),
-            "legacy_without_photo": send(None, BarcodeImage=None),
-            "flags_without_photo": send((1, 1, 1, 1, 1, 1), BarcodeImage=None),
+            "legacy_asset_only": send(None, BarcodeImage=None),
+            "flags_asset_only": send((1, 1, 1, 1, 1, 1), BarcodeImage=None),
+            "no_photo": send((1, 1, 1, 1, 1, 1), AssetImage=None, BarcodeImage=None),
         }
         print(json.dumps(out))
     """)
-    for name, case in res.items():
+    for name in ("check_without_taggingai", "no_check", "name_without_assetname", "cost_without_cost_or_date", "no_photo"):
+        case = res[name]
         assert case["status"] == 400 and case["llm_requests"] == 0, (name, case)
-        assert case["response"]["error"] == "PAYLOAD_VALIDATION_FAILED", name
-    detail = {k: v["response"]["detail"] for k, v in res.items()}
+        assert str(case["response"]["error"]).startswith("PAYLOAD_VALIDATION_FAILED:"), name
+    for name in ("legacy_asset_only", "flags_asset_only"):
+        assert res[name]["status"] == 200 and res[name]["llm_requests"] > 0, (name, res[name])
+    detail = {k: v["response"]["error"].split(": ", 1)[1] for k, v in res.items() if v["status"] == 400}
     assert detail["check_without_taggingai"].endswith("TaggingAI must be true when any check flag is enabled")
     assert detail["no_check"].endswith("At least one check flag must be true when TaggingAI is enabled")
     assert detail["name_without_assetname"].endswith("AssetName is required when AssetNameDescriptionMatch is true")
     assert detail["cost_without_cost_or_date"].endswith(
         "AcquisitionCost or AcquisitionDate is required when AcquisitionDateCostMatch is true")
-    assert detail["legacy_without_photo"] == detail["flags_without_photo"] == "Missing required field: barcodeimage"
+    assert detail["no_photo"] == "At least one of AssetImage or BarcodeImage is required"
 
 
 def test_multipart_carries_the_flags_too():
@@ -435,9 +458,13 @@ def test_multipart_carries_the_flags_too():
         print(json.dumps(out))
     """)
     assert res["echo"]["status"] == 200 and res["echo"]["llm_requests"] == 0
-    assert res["echo"]["body"]["UserAssetName"] == "Laptop"
+    assert res["echo"]["body"]["assetname"] == "Laptop"
     assert res["bad"]["status"] == 400
-    assert res["bad"]["body"]["detail"] == ("Request validation failed: taggingai: Input should be a valid boolean, "
-                                            "unable to interpret input")
+    assert res["bad"]["body"]["error"] == (
+        "PAYLOAD_VALIDATION_FAILED: Request validation failed: taggingai: Input should be a valid boolean, "
+        "unable to interpret input"
+    )
     assert res["missing_photo"]["status"] == 400
-    assert res["missing_photo"]["body"]["detail"] == "Missing required field: assetimage"
+    assert res["missing_photo"]["body"]["error"] == (
+        "PAYLOAD_VALIDATION_FAILED: At least one of AssetImage or BarcodeImage is required"
+    )

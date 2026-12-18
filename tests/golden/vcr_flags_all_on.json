@@ -69,6 +69,8 @@
   "CostCheck": "PASS",
   "CostLowerBound": 60000,
   "CostUpperBound": 100000,
+  "CostAcceptanceLower": 40000,
+  "CostAcceptanceUpper": 150000,
   "CostRange": "40000-150000",
   "PredictedCost": 80000,
   "ManualReview": false,

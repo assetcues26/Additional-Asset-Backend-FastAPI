@@ -338,6 +338,7 @@ AA_E2E_ON_OPENAI = """
     from additional_asset.core.models import AdditionalAssetRequest
     from additional_asset.services import pipeline as p
     from additional_asset.services import view_classifier as vc
+    from additional_asset.services import field_extraction as fx
 
     def jpeg(img):
         buf = io.BytesIO(); img.convert("RGB").save(buf, format="JPEG", quality=90); return buf.getvalue()
@@ -364,6 +365,9 @@ AA_E2E_ON_OPENAI = """
             "recommendedmakemodel": "DELL", "recommendedmodel": "LATITUDE 5420",
             "recommendation_confidence": 90, "selection_reasoning": "stub",
         },
+        # The separate serial / employee-name call (AA default since 3fad9e2).
+        "field_extraction": {"serial_no": "5CD1234XYZ", "serial_source": "label", "user_names": ["Ravi Kumar"],
+                             "handwritten_names": []},
     }
     calls = []
 
@@ -385,7 +389,7 @@ AA_E2E_ON_OPENAI = """
         local.label = kwargs.get("usage_label")
         calls.append(local.label)
         return real_call(*args, **kwargs)
-    p.call_llm_with_retry = vc.call_llm_with_retry = labelled
+    p.call_llm_with_retry = vc.call_llm_with_retry = fx.call_llm_with_retry = labelled
     candidate = {
         "customerid": 1, "category": "IT EQUIPMENT", "categoryid": 11, "subcategory": "LAPTOP", "subcategoryid": 111,
         "makemodel": "DELL", "makemodelid": 5, "model": "LATITUDE 5420", "modelid": 50,
@@ -397,13 +401,13 @@ AA_E2E_ON_OPENAI = """
     for route in ("content", "legacy"):
         os.environ["PHASE1_CONTENT_ROUTE_ENABLED"] = "true" if route == "content" else "false"
         os.environ["BLIND_VIEW_ENABLED"] = "true"
-        calls.clear(); sent.clear(); script[:] = [reply] * 4
+        calls.clear(); sent.clear(); script[:] = [reply] * 5
         req = AdditionalAssetRequest(asset_image_bytes=jpeg(asset_photo), barcode_image_bytes=jpeg(tag_photo),
                                      customerid=1, categoryid=None, assetclassid=None, source="multipart")
         res = p.run_additional_asset(req, f"e2e-{route}")
         for volatile in ("request_id", "timings_ms", "llm_usage"):
             res.pop(volatile, None)
-        out[route] = {"calls": list(calls), "response": json.loads(json.dumps(res, default=str)),
+        out[route] = {"calls": sorted(calls), "response": json.loads(json.dumps(res, default=str)),
                       "requests": [[r["label"], r["model"], sum(isinstance(x, list) for x in r["messages"][-1][1])] for r in sent]}
     del script[:]
     print(json.dumps(out))
@@ -421,7 +425,8 @@ def test_additional_asset_end_to_end_on_openai_gives_the_gemini_answer():
         # Vision calls on OPENAI_MODEL_NAME with their images, the catalogue pick on the text model.
         for label, model, images in got["requests"]:
             assert model == ("gpt-test-text" if label == "pinecone_selection" else "gpt-test-vision"), (label, model)
-            assert images == {"unified_phase1": 2, "blind_view": 1, "pinecone_selection": 0}[label], (label, images)
+            assert images == {"unified_phase1": 2, "blind_view": 1, "pinecone_selection": 0,
+                              "field_extraction": 2}[label], (label, images)  # serial call: both photos
 
 
 # --- service tier and prompt caching ---

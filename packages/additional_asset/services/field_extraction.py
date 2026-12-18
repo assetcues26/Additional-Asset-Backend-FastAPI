@@ -129,6 +129,31 @@ def _alnum_upper(value: Any) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", str(value or "")).upper()
 
 
+def _looks_like_client_asset_tag(value: Any) -> bool:
+    """True for typical company tracking tags (digit-only, short) — safe serial collision keys."""
+    alnum = _alnum_upper(value)
+    return bool(alnum) and alnum.isdigit() and 4 <= len(alnum) <= 20
+
+
+def _serial_typed_values(phase1: dict[str, Any] | None) -> set[str]:
+    """Values Phase 1 classified as manufacturer serial in detected_codes."""
+    out: set[str] = set()
+    if not isinstance(phase1, dict):
+        return out
+    codes = phase1.get("detected_codes")
+    if not isinstance(codes, list):
+        return out
+    for entry in codes:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("type") or "").strip().lower() != "serial":
+            continue
+        key = _alnum_upper(entry.get("value") or entry.get("text"))
+        if key:
+            out.add(key)
+    return out
+
+
 def _names_from(raw: Any, notes: list[str]) -> list[str]:
     """Clean one name list from the reply: English letters only, no commas inside a name."""
     if isinstance(raw, str):
@@ -175,7 +200,7 @@ def _name_sentence(card: list[str], hand: list[str]) -> str | None:
 
 
 def _serial_sentence(serial: str | None, source: str | None) -> str | None:
-    """Specific sentence about the serial, or None for a printed label / no serial / "N/A".
+    """Specific sentence about the serial, or None for a printed label / no serial.
 
     An unclear or missing source asks for a check too (R-019): previously any wording other than
     exactly "handwritten" or "screen" (e.g. "hand-written") silently counted as a printed label.
@@ -198,6 +223,7 @@ def finalize_field_extraction(
     serial_skipped: bool = False,
     failed: bool = False,
     use_llm_note: bool = False,
+    phase1: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Turn Gemini's reply into the 3 response fields. Returns (fields, notes for the debug log).
 
@@ -205,8 +231,12 @@ def finalize_field_extraction(
     tag reading (and the user's TagNumber), never zxing's decode: zxing can read the maker's
     serial barcode as the "tag", which would wrongly drop a correct serial.
 
+    Collision drop is skipped when the colliding "tag" was classified as type "serial" in
+    phase1.detected_codes, or when it does not look like a client digit tracking tag (likely a
+    manufacturer serial wrongly copied into detectedtagnumber).
+
     serial_skipped (Validation-Catalogue only): the name check failed, so the photo may show a
-    different asset than the declared one. The serial becomes "N/A"; the employee name stays.
+    different asset than the declared one. The serial becomes null; the employee name stays.
 
     failed: the extraction could not run (the call failed after its retries, or Phase 1's reply
     has none of the extraction keys). The fields stay empty and msg says to check manually.
@@ -221,7 +251,7 @@ def finalize_field_extraction(
     if failed:
         return (
             {
-                "suggested_serial_no": "N/A" if serial_skipped else None,
+                "suggested_serial_no": None,
                 "suggested_user_name": None,
                 "extraction_msg": MSG_EXTRACTION_FAILED,
             },
@@ -230,6 +260,7 @@ def finalize_field_extraction(
 
     reply = reply if isinstance(reply, dict) else {}
     notes: list[str] = []
+    serial_typed = _serial_typed_values(phase1)
 
     # --- Serial number ---
     serial_raw = reply.get("serial_no")
@@ -242,18 +273,28 @@ def finalize_field_extraction(
     if serial:
         serial = _clean_serial(serial, notes)
     if serial:
-        tags = {_alnum_upper(t) for t in tag_numbers if _alnum_upper(t)}
-        if _alnum_upper(serial) in tags:
+        serial_key = _alnum_upper(serial)
+        for raw_tag in tag_numbers:
+            tag_key = _alnum_upper(raw_tag)
+            if not tag_key or tag_key != serial_key:
+                continue
+            if tag_key in serial_typed:
+                notes.append("serial kept: colliding tag classified as serial")
+                continue
+            if not _looks_like_client_asset_tag(raw_tag):
+                notes.append("serial kept: colliding tag looks like manufacturer serial")
+                continue
             notes.append("serial dropped: same as tag number")
             serial = None
+            break
     source = _source_of(reply.get("serial_source"))
     if serial and source is None:
         source = "unclear"  # a serial with no source given: ask for a check (R-019)
     if source == "unclear":
         notes.append("serial source unclear")
     if serial_skipped:
-        notes.append("serial set to N/A: name check failed")
-        serial = "N/A"
+        notes.append("serial dropped: name check failed")
+        serial = None
         source = None  # no "read from a screen" warning for a skipped serial
 
     # --- Employee names: ID card / badge names first, then handwritten ones; each once ---

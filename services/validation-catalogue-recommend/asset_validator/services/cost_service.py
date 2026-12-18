@@ -1225,11 +1225,16 @@ def apply_cost_date_from_gemini(
             result.acquisition_date_invalid_reason = invalid_reason
             result.acquisition_date_valid = invalid_reason is None
         elif COST_TRUST_DECLARED_WHEN_UNSURE:
-            # No release year identified — only a future date is provably wrong.
+            # No release year identified — future dates and implausibly ancient dates fail.
+            # Trust only near-term / recent dates when the model year is unknown (QA: 1990).
             reference_today = today or date.today()
+            max_age_years = 30
             if acquisition_date > reference_today:
                 result.acquisition_date_valid = False
                 result.acquisition_date_invalid_reason = "future_date"
+            elif acquisition_date.year < (reference_today.year - max_age_years):
+                result.acquisition_date_valid = False
+                result.acquisition_date_invalid_reason = "invalid_release_year"
             else:
                 result.acquisition_date_valid = True
                 result.acquisition_date_invalid_reason = None

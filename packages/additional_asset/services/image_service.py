@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
 import warnings
 from io import BytesIO
@@ -18,6 +19,32 @@ from additional_asset.core import config
 MAX_IMAGE_PIXELS = config.max_image_pixels()
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 warnings.simplefilter("error", Image.DecompressionBombWarning)
+
+# Both uploaded photos together. Env may only lower this; it cannot go above 1 MiB.
+COMBINED_IMAGE_LIMIT_BYTES = 1024 * 1024
+
+
+def combined_image_limit_bytes() -> int:
+    raw = os.getenv("MAX_COMBINED_IMAGE_BYTES", "").strip()
+    if not raw:
+        return COMBINED_IMAGE_LIMIT_BYTES
+    try:
+        asked = int(raw)
+    except ValueError:
+        return COMBINED_IMAGE_LIMIT_BYTES
+    if asked < 1:
+        return COMBINED_IMAGE_LIMIT_BYTES
+    return min(asked, COMBINED_IMAGE_LIMIT_BYTES)
+
+
+def require_combined_image_bytes(asset: bytes | None, barcode: bytes | None) -> None:
+    """Reject when the two received images together exceed 1 MB."""
+    total = len(asset or b"") + len(barcode or b"")
+    limit = combined_image_limit_bytes()
+    if total > limit:
+        raise ValueError(
+            f"Combined image input is {total} bytes; the limit is {limit} bytes (1 MB)"
+        )
 
 
 def _too_many_pixels(
@@ -98,8 +125,10 @@ def prepare_image_bytes(
     meta: dict = {"label": label, "input_bytes": len(image_bytes)}
     if not image_bytes:
         raise ValueError(f"Empty {label} image")
-    if len(image_bytes) > 10 * 1024 * 1024:
-        raise ValueError(f"{label} image exceeds 10MB limit")
+    if len(image_bytes) > combined_image_limit_bytes():
+        raise ValueError(
+            f"{label} image exceeds the 1 MB image budget ({len(image_bytes)} bytes)"
+        )
 
     try:
         opened = Image.open(BytesIO(image_bytes))

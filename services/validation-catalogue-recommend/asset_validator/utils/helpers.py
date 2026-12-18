@@ -85,12 +85,12 @@ def is_placeholder_name(name, description) -> bool:
     return all(word in _PLACEHOLDER_NAME_WORDS for word in words)
 
 
-# Model-written text ("Jost's semi-electric stacker") carries punctuation that breaks a
-# consumer which inlines strings into SQL rather than using parameterized queries: an ASCII
-# apostrophe terminates the quoted literal. Fold the apostrophe family to a backtick, and the
-# other non-ASCII punctuation Gemini emits down to ASCII so non-UTF8 columns cannot fail either.
+# Model-written text ("Jost's semi-electric stacker") carries punctuation outside the consumer
+# database's character allow-list, the ASCII apostrophe first. Fold the apostrophe family to a
+# backtick, and the other non-ASCII punctuation Gemini emits down to ASCII so non-UTF8 columns
+# cannot fail either.
 _DB_SAFE_TEXT_MAP = {
-    "'": "`",    # '  straight apostrophe — the character that breaks concatenated SQL
+    "'": "`",    # '  straight apostrophe — outside the consumer's allow-list
     "‘": "`",    # '  left single quote
     "’": "`",    # '  right single quote / typographic apostrophe
     "ʼ": "`",    # ʼ  modifier letter apostrophe

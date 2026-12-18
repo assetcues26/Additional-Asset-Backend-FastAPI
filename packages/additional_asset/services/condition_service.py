@@ -75,7 +75,16 @@ def normalize_condition(raw: dict | None, detected_asset: str = "") -> dict | No
     # false-positives on phrases like "no visible damage".
     cond["has_damage"] = bool(items)
 
-    # Minimal public shape for AA
-    if "condition_summary" not in cond and cond.get("summary"):
-        cond["condition_summary"] = cond.get("summary")
+    # summary is the one damage line the UI shows. condition_summary is the same sentence.
+    sentence = _condition_sentence(cond.get("summary")) or _condition_sentence(cond.get("condition_summary"))
+    if sentence:
+        cond["summary"] = sentence
+        cond["condition_summary"] = sentence
     return cond
+
+
+def _condition_sentence(value) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    return text or None

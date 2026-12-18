@@ -323,7 +323,7 @@ _BRAND_ALIASES: dict[str, frozenset[str]] = {
     "hitachi": frozenset({"hitachi"}),
     "ifb": frozenset({"ifb"}),
     "kelvinator": frozenset({"kelvinator"}),
-    # "Lloyds" is how registers write it ("AC-1 TON Lloyds A0768301", Pidilite 2026-09-22).
+    # "Lloyds" is how registers write it ("AC-1 TON Lloyds ...", a recorded asset register).
     "lloyd": frozenset({"lloyd", "lloyds"}),
     "orient": frozenset({"orient"}),
     "symphony": frozenset({"symphony"}),
@@ -583,13 +583,13 @@ def _asset_photo_brand_keys(output: dict, gemini_output: dict | None = None) -> 
             re.search(r"\b" + re.escape(w) + r"(?:s|es)?\b", lowered) for w in words
         )
         if about_asset:
-            # The client's own name on its asset tag ("a `Cipla` asset tag sticker on the lid")
+            # The client's own name on its asset tag ("a `Contoso` asset tag sticker on the lid")
             # is not the device's brand: a name that appears only on the tag is left out.
             brands |= found - (_tag_logo_brands(sentence) - brands)
     return brands
 
 
-# "`Cipla` asset tag sticker", "Sun Pharma sticker", "Bosch asset label": the word before a
+# "`Contoso` asset tag sticker", "Fabrikam sticker", "Bosch asset label": the word before a
 # tag/sticker/label is whoever owns the tag, not whoever made the device.
 _TAG_LOGO_RE = re.compile(
     r"[`'\"]?([A-Za-z][\w-]*)[`'\"]?\s+(?:asset\s+|branding\s+)?(?:tags?|stickers?|labels?)\b"
@@ -1233,8 +1233,8 @@ def enforce_makemodel_brand_vs_vision(
 
     The make/model prompt treats brand as soft on purpose — "If product type matches but user
     Make/Model brand differs from visible branding → still APPROVE" — so it judges product type
-    only. Pidilite tag 1000005803 (2026-09-22) is where that goes wrong: makemodel "Split Air
-    Conditioner LLoyd", the photo an LG split AC with the LG logo beside the tag. Product type
+    only. A recorded request shows where that goes wrong: makemodel "Split Air Conditioner
+    LLoyd", the photo an LG split AC with the LG logo beside the tag. Product type
     matched, so the classification passed and every status read "matched", while the name
     check on the same record failed for the same brand.
 
@@ -1594,6 +1594,30 @@ def _visible_asset_text(output: dict, gemini_output: dict | None = None) -> str:
     return "; ".join(_visible_asset_items(output, gemini_output)).strip()
 
 
+_COLOUR_TOKENS = {
+    "black", "white", "grey", "gray", "silver", "blue", "green", "red", "yellow",
+    "brown", "beige", "orange", "pink", "purple", "gold", "cream", "ivory", "maroon",
+}
+_COLOUR_NORMALIZE = {"gray": "grey"}
+
+
+def _colour_keys(text: str) -> set[str]:
+    """Basic colour words named in asset text (for reconcile colour-conflict guard)."""
+    found: set[str] = set()
+    for token in re.findall(r"[a-z]+", str(text or "").casefold()):
+        if token in _COLOUR_TOKENS:
+            found.add(_COLOUR_NORMALIZE.get(token, token))
+    return found
+
+
+def _colours_conflict(name_text: str, vision_text: str) -> bool:
+    name_colours = _colour_keys(name_text)
+    vision_colours = _colour_keys(vision_text)
+    if not name_colours or not vision_colours:
+        return False
+    return not bool(name_colours & vision_colours)
+
+
 def reconcile_namedescription_with_vision(
     output: dict,
     asset_name: str,
@@ -1604,18 +1628,19 @@ def reconcile_namedescription_with_vision(
 
     Guards against the two dominant false-reject modes: wording differences within one
     family ("dining table" vs "office table"), and vision naming a secondary object as
-    primary while the real asset sits elsewhere in the same photo. Brand conflicts are
-    left untouched — enforce_asset_name_vs_vision owns those.
-
-    It lifts on the eleven families of before 2026-11-02 only (6.1). It lifts an N whatever its reason — colour, tag
-    position, brand — so each new family would widen it: replayed over the 15-29 Oct logs, the new families lifted
-    rejections that were right (a colour, a tag on another object, works records naming several assets).
+    primary while the real asset sits elsewhere in the same photo. Brand and colour
+    conflicts are never lifted — those rejections are intentional.
     """
     if output.get("error") or output.get("namedescriptionmatch") != "N":
         return
 
     name = str(asset_name or "").strip()
     if not name:
+        return
+
+    # Preserve intentional N reasons from the name-match model (colour / brand).
+    prior_reason = str(output.get("namedescriptionreasoning") or "").casefold()
+    if any(cue in prior_reason for cue in ("colour", "color", "brand")):
         return
 
     name_cats = _detect_product_categories(name)
@@ -1640,6 +1665,10 @@ def reconcile_namedescription_with_vision(
         strip_negated_clauses(str(output.get("imageAnalysis") or ""), sep="; "),
     )
     if not frame_text:
+        return
+
+    # Colour mismatch (black desk vs white desk) must stay N.
+    if _colours_conflict(name, _join_texts(detected_text, frame_text)):
         return
 
     # A safe is the same kind only as a safe (6.1): "Storage cabinet" is not lifted on a metal safe.

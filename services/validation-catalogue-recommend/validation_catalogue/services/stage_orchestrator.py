@@ -36,6 +36,7 @@ from validation_catalogue.services.cost_check import (
     finalize_cost_after_catalogue,
     run_cost_llm_phase,
 )
+from additional_asset.services.recapture_check import join_and_apply_recapture
 from validation_catalogue.services.generation import (
     apply_field_extraction,
     apply_phase1_to_response,
@@ -722,6 +723,17 @@ def run_overlapped_stages(
             route_mode=ctx.route_mode,
             preserve_tag_verdict=early_tag,
         )
+        recapture_applied = join_and_apply_recapture(
+            response, ctx.recapture_job, request_id=ctx.request_id
+        )
+        if ctx.recapture_job is not None:
+            clog.step(
+                "recapture",
+                applied=recapture_applied,
+                enforce=config.recapture_enforce(),
+                imageReadability=response.get("imageReadability"),
+                cues=response.get("_recaptured"),
+            )
         if phase1_error:
             abandon_speculative = True
             return

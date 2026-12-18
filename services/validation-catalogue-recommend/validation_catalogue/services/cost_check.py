@@ -55,8 +55,8 @@ def _apply_manual_review_from_cost(response: dict[str, Any]) -> None:
     """VCR soft policy after category bands.
 
     - Compare declared cost to market L–U × COST_MARKET_REVIEW_FACTOR (default 1.5 → L/1.5 .. U×1.5).
-    - Outside that band → ManualReview with reason ``cost_check``, CostCheck stays PASS
-      (never FAIL for a pricing mismatch — only placeholder / invalid cost FAILs).
+    - Outside that band → ManualReview with reason ``cost_check``, CostCheck stays PASS.
+      A placeholder or an incomplete valuation does the same. CostCheck is never FAIL.
     - Invalid acquisition year/date → ManualReview with reason ``acquisition_date`` (same soft rule).
     """
     reasons: list[str] = []
@@ -64,19 +64,22 @@ def _apply_manual_review_from_cost(response: dict[str, Any]) -> None:
     market_lo = _as_float(response.get("cost_lower_bound"))
     market_hi = _as_float(response.get("cost_upper_bound"))
     factor = cost_market_review_factor()
-
-    if user_cost is not None and is_placeholder_cost(user_cost):
-        response["cost_check"] = "FAIL"
-        reasons.append("cost_check")
-    elif user_cost is not None and market_lo is not None and market_hi is not None:
-        soft_lo = round(market_lo / factor, 2)
-        soft_hi = round(market_hi * factor, 2)
+    soft_lo = soft_hi = None
+    if market_lo is not None and market_hi is not None:
+        soft_lo = int(round(market_lo / factor))
+        soft_hi = int(round(market_hi * factor))
         if soft_lo > soft_hi:
             soft_lo, soft_hi = soft_hi, soft_lo
-        # Accepted range shown in the UI = market × review factor (not the 4×/6× major band).
+        # Same numbers the backend stores: market band, then the wider accepted band.
+        # cost_range is that accepted band, not a second copy of the market min-max.
         response["cost_acceptance_lower"] = soft_lo
         response["cost_acceptance_upper"] = soft_hi
         response["cost_range"] = format_cost_range(soft_lo, soft_hi)
+
+    if user_cost is not None and is_placeholder_cost(user_cost):
+        response["cost_check"] = "PASS"
+        reasons.append("cost_check")
+    elif user_cost is not None and soft_lo is not None and soft_hi is not None:
         response["cost_check"] = "PASS"
         if not (soft_lo <= user_cost <= soft_hi):
             reasons.append("cost_check")
@@ -120,10 +123,16 @@ def _apply_incomplete_cost_trust(
     )
     if user_cost is not None:
         trusted = COST_INCOMPLETE_TRUSTS_DECLARED_ENABLED or COST_TRUST_DECLARED_WHEN_UNSURE
-        response["cost_check"] = "PASS" if trusted else "FAIL"
-        if is_placeholder_cost(user_cost):
-            response["cost_check"] = "FAIL"
+        # Never FAIL. An untrusted or placeholder declared cost is PASS plus manual review.
+        response["cost_check"] = "PASS"
+        if is_placeholder_cost(user_cost) or not trusted:
+            reasons = list(response.get("manual_review_reasons") or [])
+            if "cost_check" not in reasons:
+                reasons.append("cost_check")
+            response["manual_review_reasons"] = reasons
+            response["manual_review"] = True
         accept_min, accept_max = compute_declared_fallback_bounds(user_cost)
+        accept_min, accept_max = int(round(accept_min)), int(round(accept_max))
         response["cost_acceptance_lower"] = accept_min
         response["cost_acceptance_upper"] = accept_max
         response["cost_range"] = format_cost_range(accept_min, accept_max)
@@ -286,13 +295,6 @@ def run_cost_llm_phase(
                 pass
         else:
             response["cost_check"] = None
-            if (
-                cost_result.cost_lower_bound is not None
-                and cost_result.cost_upper_bound is not None
-            ):
-                response["cost_range"] = format_cost_range(
-                    cost_result.cost_lower_bound, cost_result.cost_upper_bound
-                )
 
         if acquisition_date is not None:
             response["acquisitiondate"] = format_acquisition_date(acquisition_date)

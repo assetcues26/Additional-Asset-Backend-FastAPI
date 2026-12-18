@@ -31,9 +31,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from additional_asset.core import config
-from additional_asset.core.models import AdditionalAssetRequest, to_external_response
+from additional_asset.core.models import (
+    AdditionalAssetRequest,
+    parse_optional_tag_number_check,
+    to_external_response,
+)
+from additional_asset.services.image_service import require_combined_image_bytes
+from additional_asset.integration import (
+    SERVICE_ADDITIONAL,
+    echo_input_fields,
+    to_integration_response,
+)
 from additional_asset.services.pipeline import run_additional_asset
 from additional_asset.utils.helpers import to_int_or_none
+from additional_asset.utils.input_fields import InputFields
 
 load_dotenv()
 
@@ -71,14 +82,27 @@ async def _size_pipeline_executor() -> None:
     logging.info("pipeline executor: %s threads", workers)
 
 
-def _error(request_id: str, code: str, detail: str, status: int = 400) -> JSONResponse:
-    body = {
-        "request_id": request_id,
-        "error": code,
-        "detail": detail,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-    return JSONResponse(content=body, status_code=status)
+def _error(request: Request, request_id: str, code: str, detail: str, status: int = 400) -> JSONResponse:
+    # Every response of this route is the integration body, errors included (same as validation).
+    body: dict[str, Any] = to_integration_response(
+        SERVICE_ADDITIONAL,
+        {"request_id": request_id},
+        http_status=status,
+        error_code=code,
+        error_detail=detail,
+    )
+    _apply_input_echo(request, body)
+    return JSONResponse(
+        content=body,
+        status_code=status,
+        headers={"X-Response-Format": "integration"},
+    )
+
+
+def _apply_input_echo(request: Request, body: dict[str, Any]) -> None:
+    items = getattr(request.state, "input_echo", None)
+    if items:
+        echo_input_fields(body, items)
 
 
 def _decode_b64_image(value: Any, field: str) -> bytes:
@@ -100,8 +124,10 @@ async def _parse_multipart(request: Request) -> AdditionalAssetRequest:
         raise ValueError("Multipart transport is disabled")
 
     form = await request.form()
-    asset_file = form.get("assetimage") or form.get("AssetImage")
-    barcode_file = form.get("barcodeimage") or form.get("BarcodeImage")
+    request.state.input_echo = list(form.multi_items())
+    fields = InputFields(form.multi_items())  # field names in any case, with or without underscores
+    asset_file = fields.get("assetimage")
+    barcode_file = fields.get("barcodeimage")
     if asset_file is None:
         raise ValueError("Missing required field: assetimage")
     if barcode_file is None:
@@ -117,20 +143,25 @@ async def _parse_multipart(request: Request) -> AdditionalAssetRequest:
             return bytes(item)
         raise ValueError("Expected uploaded file for image field")
 
-    customerid = to_int_or_none(form.get("customerid") or form.get("CustomerId"))
-    categoryid = to_int_or_none(form.get("categoryid") or form.get("CategoryId"))
-    assetclassid = to_int_or_none(form.get("assetclassid") or form.get("AssetClassId"))
+    customerid = to_int_or_none(fields.get("customerid"))
+    categoryid = to_int_or_none(fields.get("categoryid"))
+    assetclassid = to_int_or_none(fields.get("assetclassid"))
 
     if customerid is None:
         raise ValueError("Missing or invalid required field: customerid")
 
+    asset_image_bytes = await _file_bytes(asset_file)
+    barcode_image_bytes = await _file_bytes(barcode_file)
+    require_combined_image_bytes(asset_image_bytes, barcode_image_bytes)
+    tag_number_check = parse_optional_tag_number_check(form.multi_items())
     return AdditionalAssetRequest(
-        asset_image_bytes=await _file_bytes(asset_file),
-        barcode_image_bytes=await _file_bytes(barcode_file),
+        asset_image_bytes=asset_image_bytes,
+        barcode_image_bytes=barcode_image_bytes,
         customerid=customerid,
         categoryid=categoryid,
         assetclassid=assetclassid,
         source="multipart",
+        tag_number_check=tag_number_check,
     )
 
 
@@ -143,12 +174,15 @@ async def _parse_json(request: Request) -> AdditionalAssetRequest:
         raise ValueError(f"Invalid JSON body: {exc}") from exc
     if not isinstance(body, dict):
         raise ValueError("JSON body must be an object")
+    # Same shallow key-count guard as the validation route, before the echo is recorded.
+    if len(body) > 64:
+        raise ValueError("JSON body has too many fields")
+    request.state.input_echo = list(body.items())
+
+    fields = InputFields(body.items())  # field names in any case, with or without underscores
 
     def pick(*keys: str) -> Any:
-        for k in keys:
-            if k in body and body[k] is not None:
-                return body[k]
-        return None
+        return fields.get(*keys)
 
     customerid = to_int_or_none(pick("customerid", "CustomerId"))
     categoryid = to_int_or_none(pick("categoryid", "CategoryId"))
@@ -157,13 +191,18 @@ async def _parse_json(request: Request) -> AdditionalAssetRequest:
     if customerid is None:
         raise ValueError("Missing or invalid required field: customerid")
 
+    asset_image_bytes = _decode_b64_image(pick("assetimage", "AssetImage"), "assetimage")
+    barcode_image_bytes = _decode_b64_image(pick("barcodeimage", "BarcodeImage"), "barcodeimage")
+    require_combined_image_bytes(asset_image_bytes, barcode_image_bytes)
+    tag_number_check = parse_optional_tag_number_check(body.items())
     return AdditionalAssetRequest(
-        asset_image_bytes=_decode_b64_image(pick("assetimage", "AssetImage"), "assetimage"),
-        barcode_image_bytes=_decode_b64_image(pick("barcodeimage", "BarcodeImage"), "barcodeimage"),
+        asset_image_bytes=asset_image_bytes,
+        barcode_image_bytes=barcode_image_bytes,
         customerid=customerid,
         categoryid=categoryid,
         assetclassid=assetclassid,
         source="json",
+        tag_number_check=tag_number_check,
     )
 
 
@@ -188,10 +227,11 @@ async def additional_asset(request: Request) -> JSONResponse:
     try:
         parsed = await _parse_request(request)
     except ValueError as exc:
-        return _error(request_id, "PAYLOAD_VALIDATION_FAILED", str(exc), 400)
-    except Exception as exc:
+        return _error(request, request_id, "PAYLOAD_VALIDATION_FAILED", str(exc), 400)
+    except Exception:
+        # The full error goes to the log only; the caller gets a fixed sentence (same as validation).
         logging.exception("[%s] parse failed", request_id)
-        return _error(request_id, "PAYLOAD_VALIDATION_FAILED", str(exc), 400)
+        return _error(request, request_id, "PAYLOAD_VALIDATION_FAILED", "Unable to parse request", 400)
 
     try:
         # Pipeline is sync (ThreadPoolExecutor inside); run in thread to avoid blocking the event loop.
@@ -204,11 +244,19 @@ async def additional_asset(request: Request) -> JSONResponse:
             status = 502
         else:
             status = 200
-        external = to_external_response(result)
-        return JSONResponse(content=external, status_code=status)
-    except Exception as exc:
+        # The PascalCase body is only the mapping's input: every response is the integration body.
+        # A ResponseFormat field, X-Response-Format header or response_format query is accepted and ignored.
+        body = to_integration_response(SERVICE_ADDITIONAL, to_external_response(result), http_status=status)
+        _apply_input_echo(request, body)
+        return JSONResponse(
+            content=body,
+            status_code=status,
+            headers={"X-Response-Format": "integration"},
+        )
+    except Exception:
+        # The full error goes to the log only; the caller gets a fixed sentence (same as validation).
         logging.exception("[%s] unhandled", request_id)
-        return _error(request_id, "INTERNAL_SERVER_ERROR", str(exc), 500)
+        return _error(request, request_id, "INTERNAL_SERVER_ERROR", "Internal server error", 500)
 
 
 @app.get("/api/health")

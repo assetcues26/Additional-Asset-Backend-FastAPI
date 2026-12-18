@@ -117,9 +117,9 @@ SUGGESTION_RESPECTS_PHOTO_BRAND_ENABLED = (
 )
 
 # A make/model that names a brand the photo contradicts fails the classification. The make/model
-# prompt judges product type only ("brand differences alone do NOT reject"), so Pidilite tag
-# 1000005803 — makemodel "Split Air Conditioner LLoyd", an LG AC in the photo — passed with every
-# status "matched". Set false to go back to judging make/model on product type alone.
+# prompt judges product type only ("brand differences alone do NOT reject"), so a recorded request
+# with makemodel "Split Air Conditioner LLoyd" and an LG AC in the photo passed with every status
+# "matched". Set false to go back to judging make/model on product type alone.
 MAKEMODEL_BRAND_CHECK_ENABLED = (
     os.getenv("MAKEMODEL_BRAND_CHECK_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 )

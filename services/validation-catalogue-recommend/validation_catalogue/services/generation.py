@@ -36,6 +36,11 @@ from additional_asset.services.field_extraction import (
 )
 from additional_asset.services.gemini_client import call_llm_with_retry, get_shared_models
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
+from additional_asset.services.recapture_check import (
+    RecaptureDetection,
+    join_and_apply_recapture,
+    start_recapture_if_enabled,
+)
 from additional_asset.services.tag_merge import merge_tag_fields, order_decoded_prefer_tag_like
 from additional_asset.services.view_classifier import ViewClassification, pick_asset_and_tag_slots
 from additional_asset.utils.helpers import truncate_for_phase2
@@ -80,15 +85,29 @@ _EARLY_IDENTITY_PATTERNS: dict[str, re.Pattern[str]] = {
 
 
 def _extract_early_identity(partial_json: str) -> dict[str, Any] | None:
-    out: dict[str, Any] = {}
-    for key, rx in _EARLY_IDENTITY_PATTERNS.items():
-        m = rx.search(partial_json)
-        if not m:
-            return None
+    """Start the catalogue once the asset name is in the stream.
+
+    The name is the first key. Waiting for the description and the tag notes
+    held the catalogue until the photo reply was almost finished.
+    """
+    asset_match = _EARLY_IDENTITY_PATTERNS["detectedAsset"].search(partial_json)
+    if not asset_match:
+        return None
+    try:
+        asset = json.loads(asset_match.group(1))
+    except Exception:
+        return None
+    if not str(asset or "").strip():
+        return None
+    out: dict[str, Any] = {"detectedAsset": asset}
+    for key in ("detected_description", "imageAnalysis"):
+        match = _EARLY_IDENTITY_PATTERNS[key].search(partial_json)
+        if not match:
+            continue
         try:
-            out[key] = json.loads(m.group(1))
+            out[key] = json.loads(match.group(1))
         except Exception:
-            return None
+            continue
     return out
 
 
@@ -120,6 +139,9 @@ class GenerationContext:
     llm_note: bool = False
     fx_executor: ThreadPoolExecutor | None = None
     fut_fx: Future | None = None
+    # Photo-of-photo (RECAPTURE_DETECTION_ENABLED); joined after phase1.
+    recapture_job: RecaptureDetection | None = None
+    request_id: str = ""
     _b64_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
@@ -155,6 +177,41 @@ class GenerationContext:
             self.fx_executor = None
 
 
+def _prepare_present(raw: bytes, max_edge: int, request_id: str, label: str) -> tuple[bytes, dict]:
+    """Skip a photo the caller did not send. An empty upload is not an error."""
+    if not raw:
+        return b"", {"label": label, "input_bytes": 0, "skipped": True}
+    return prepare_image_bytes(raw, max_edge, config.image_jpeg_quality(), request_id, label)
+
+
+def _photos_for_model(*encoded: str) -> list[dict[str, str]]:
+    return [{"mime_type": "image/jpeg", "data": data} for data in encoded if data]
+
+
+def _single_photo_note(asset_b64: str, barcode_b64: str) -> str:
+    """The upload field is not a role. One frame may contain the asset and the tag.
+
+    The two-photo note is part of the instructions replayed on recorded requests (REVIEW.md C-3): changing it
+    changes what the model writes. The one-photo note says that a sticker close-up is not a view of the asset:
+    "Read whatever is visible" let a lone tag photo pass as the asset (a sticker logo read as a "Solar panel").
+    """
+    if asset_b64 and barcode_b64:
+        return (
+            "\n\nTWO PHOTOS WERE SENT. The upload fields are not roles. Either photo may show "
+            "the asset, the tag, or both. Decide from the pixels.\n"
+        )
+    if asset_b64 or barcode_b64:
+        return (
+            "\n\nONLY ONE PHOTO WAS SENT. It may show the asset, the tag, or both in the same "
+            "frame. Use it for the asset fields only when the asset itself is in view. A close-up of "
+            "the tag sticker on a small patch of surface is not a view of the asset: then set "
+            "full_asset_photo_present=false and detectedAsset=null, and never name an asset from the "
+            "sticker's logo or the surface around it. Read the tag from the same frame. Do not expect "
+            "a second photo.\n"
+        )
+    return ""
+
+
 def begin_generation_phase(
     *,
     asset_image_bytes: bytes,
@@ -171,6 +228,8 @@ def begin_generation_phase(
         pixel_gate=config.blank_image_gate_enabled(),
         phase1_content_route=config.phase1_content_route_enabled(),
         blind_view=config.blind_view_enabled(),
+        recapture_detection=config.recapture_detection_enabled(),
+        recapture_enforce=config.recapture_enforce(),
     )
 
     vision_model, text_model = get_shared_models()
@@ -178,25 +237,12 @@ def begin_generation_phase(
 
     t0 = time.perf_counter()
     try:
-        with ThreadPoolExecutor(max_workers=2) as prep_pool:
-            fut_a = prep_pool.submit(
-                prepare_image_bytes,
-                asset_image_bytes,
-                config.asset_image_max_edge(),
-                config.image_jpeg_quality(),
-                request_id,
-                "asset",
-            )
-            fut_b = prep_pool.submit(
-                prepare_image_bytes,
-                barcode_image_bytes,
-                config.barcode_image_max_edge(),
-                config.image_jpeg_quality(),
-                request_id,
-                "barcode",
-            )
-            asset_jpeg, asset_meta = fut_a.result()
-            barcode_jpeg, barcode_meta = fut_b.result()
+        asset_jpeg, asset_meta = _prepare_present(
+            asset_image_bytes, config.asset_image_max_edge(), request_id, "asset"
+        )
+        barcode_jpeg, barcode_meta = _prepare_present(
+            barcode_image_bytes, config.barcode_image_max_edge(), request_id, "barcode"
+        )
     except Exception as exc:
         logger.step("preprocess", error=str(exc))
         return GenerationContext(ok=False, error=f"IMAGE_PREPROCESS_FAILED: {exc}")
@@ -205,8 +251,18 @@ def begin_generation_phase(
     timings["preprocess"] = preprocess_ms
     logger.step("preprocess", latency_ms=preprocess_ms, asset=asset_meta, barcode=barcode_meta)
 
-    asset_b64 = bytes_to_b64(asset_jpeg)
-    barcode_b64 = bytes_to_b64(barcode_jpeg)
+    asset_b64 = bytes_to_b64(asset_jpeg) if asset_jpeg else ""
+    barcode_b64 = bytes_to_b64(barcode_jpeg) if barcode_jpeg else ""
+    if not asset_b64 and not barcode_b64:
+        return GenerationContext(ok=False, error="IMAGE_PREPROCESS_FAILED: no photo was sent")
+
+    # Photo-of-photo: parallel with phase1 when RECAPTURE_DETECTION_ENABLED (default off).
+    recapture_job = start_recapture_if_enabled(
+        model,
+        asset_b64=asset_b64,
+        barcode_b64=barcode_b64,
+        request_id=request_id,
+    )
 
     # --- Serial number + employee name ---
     # Switch off (default): the rules go into the Phase 1 prompt. Switch on: own small call with
@@ -217,10 +273,7 @@ def begin_generation_phase(
     fut_fx: Future | None = None
     if separate_fx:
         usage_for_fx = get_request_usage()
-        fx_images = [
-            {"mime_type": "image/jpeg", "data": asset_b64},
-            {"mime_type": "image/jpeg", "data": barcode_b64},
-        ]
+        fx_images = _photos_for_model(asset_b64, barcode_b64)
 
         def _field_extraction_job() -> tuple[dict[str, Any], float]:
             bind_request_usage(usage_for_fx)
@@ -261,30 +314,30 @@ def begin_generation_phase(
         prompt = build_unified_phase1_content_route_prompt()
         if not separate_fx:
             prompt += build_field_extraction_phase1_section(with_note=llm_note)
-        images = [
-            {"mime_type": "image/jpeg", "data": asset_b64},
-            {"mime_type": "image/jpeg", "data": barcode_b64},
-        ]
+        prompt += _single_photo_note(asset_b64, barcode_b64)
+        images = _photos_for_model(asset_b64, barcode_b64)
 
         def _zxing() -> tuple[list[dict[str, Any]], float]:
             # Yield briefly so Wave-1 HTTPS payloads flush before C++ ZXing burns vCPU on fractional cloud cores.
             time.sleep(0.06)
             t_z = time.perf_counter()
             z_deadline = t_z + zxing_budget_sec
-            raw_codes = decode_codes_from_image(
-                barcode_image_bytes,
-                user_tagnumber=None,
-                request_id=request_id,
-                label="barcode",
-                cancel_event=zxing_cancel,
-                deadline=z_deadline,
-            )
-            if not raw_codes and not zxing_cancel.is_set() and time.perf_counter() < z_deadline:
+            # The tag photo first, with the whole budget; the asset photo only as a backup when the tag photo
+            # gave nothing (as before cd84f8e, proven on the replay of real requests). Reading the asset photo
+            # first could use up the shared budget so the tag photo was never read. A one-photo request skips
+            # the empty slot, so its photo gets the whole budget. "barcode" keeps the tag-photo ranking bonus.
+            raw_codes: list[dict[str, Any]] = []
+            for raw, label in (
+                (barcode_image_bytes, "barcode"),
+                (asset_image_bytes, "asset_slot_backup"),
+            ):
+                if raw_codes or not raw or zxing_cancel.is_set() or time.perf_counter() >= z_deadline:
+                    continue
                 raw_codes = decode_codes_from_image(
-                    asset_image_bytes,
+                    raw,
                     user_tagnumber=None,
                     request_id=request_id,
-                    label="asset_slot_backup",
+                    label=label,
                     cancel_event=zxing_cancel,
                     deadline=z_deadline,
                 )
@@ -369,40 +422,29 @@ def begin_generation_phase(
         )
 
         prompt = build_unified_phase1_prompt()
-        if views:
-            prompt += (
-                "\n\nSLOT NOTE AFTER BLIND VIEW: "
-                f"Image 1 is the routed asset photo (upload slot '{asset_slot}', view={views.get(asset_slot)}). "
-                f"Image 2 is the routed barcode/tag photo (upload slot '{tag_slot}', view={views.get(tag_slot)}). "
-                "Prefer Image 1 for asset analysis/condition and Image 2 for tag/barcode fields.\n"
-            )
-        else:
-            prompt += (
-                "\n\nSLOT NOTE (upload order; blind view skipped): "
-                "Image 1 is the asset upload slot. Image 2 is the barcode/tag upload slot. "
-                "Prefer Image 1 for asset analysis/condition and Image 2 for tag/barcode fields.\n"
-            )
         if not separate_fx:
             prompt += build_field_extraction_phase1_section(with_note=llm_note)
-        images = [
-            {"mime_type": "image/jpeg", "data": routed_asset_b64},
-            {"mime_type": "image/jpeg", "data": routed_tag_b64},
-        ]
+        prompt += _single_photo_note(routed_asset_b64, routed_tag_b64)
+        images = _photos_for_model(routed_asset_b64, routed_tag_b64)
         asset_slot_orig = slot_orig.get(asset_slot) or asset_image_bytes
 
         def _zxing() -> tuple[list[dict[str, Any]], float]:
             t_z = time.perf_counter()
-            codes = decode_codes_from_image(
-                routed_tag_orig, user_tagnumber=None, request_id=request_id, label="tag"
-            )
-            if not codes:
-                codes = decode_codes_from_image(
-                    asset_slot_orig,
-                    user_tagnumber=None,
-                    request_id=request_id,
-                    label="asset_slot_backup",
+            # Tag photo first, the asset photo only as a backup when it gave nothing (as before cd84f8e).
+            # A one-photo request skips the empty slot; the same photo in both slots is read once.
+            raw_codes: list[dict[str, Any]] = []
+            seen: set[int] = set()
+            for raw, label in (
+                (routed_tag_orig, "tag"),
+                (asset_slot_orig, "asset_slot_backup"),
+            ):
+                if raw_codes or not raw or id(raw) in seen:
+                    continue
+                seen.add(id(raw))
+                raw_codes = decode_codes_from_image(
+                    raw, user_tagnumber=None, request_id=request_id, label=label
                 )
-            return codes, round((time.perf_counter() - t_z) * 1000, 2)
+            return order_decoded_prefer_tag_like(raw_codes), round((time.perf_counter() - t_z) * 1000, 2)
 
         def _phase1() -> tuple[dict[str, Any], float]:
             bind_request_usage(usage)
@@ -450,6 +492,8 @@ def begin_generation_phase(
         llm_note=llm_note,
         fx_executor=fx_executor,
         fut_fx=fut_fx,
+        recapture_job=recapture_job,
+        request_id=request_id,
     )
 
 
@@ -468,7 +512,7 @@ def apply_field_extraction(
     response is untouched.
 
     name_failed: AssetName/Description was checked and is not Y. The photo may then show a
-    different asset than the declared one, so the serial is "N/A"; the employee name stays.
+    different asset than the declared one, so the serial is null; the employee name stays.
     """
     reply: dict[str, Any] = {}
     call_ms = None
@@ -504,6 +548,7 @@ def apply_field_extraction(
             serial_skipped=name_failed,
             failed=failed,
             use_llm_note=ctx.llm_note,
+            phase1=phase1 if isinstance(phase1, dict) else None,
         )
         response.update(fields)
     except Exception as exc:
@@ -559,6 +604,12 @@ def apply_phase1_to_response(
     response["imageAnalysis"] = phase1.get("imageAnalysis")
     response["detectedAsset"] = phase1.get("detectedAsset")
     response["detected_description"] = phase1.get("detected_description")
+    # Internal (never returned): the photo call's own "is there a proper view of the asset" answer, which the
+    # one-photo policy (single_photo.py) reads. True / False / None when it did not answer.
+    response["_full_asset_photo_present"] = phase1.get("full_asset_photo_present")
+    # Y when the asset is visible, E when the frame shows nothing. Not a match verdict.
+    if phase1.get("imageReadability") is not None:
+        response["imageReadability"] = phase1.get("imageReadability")
     response["condition"] = normalize_condition(
         phase1.get("condition") if isinstance(phase1.get("condition"), dict) else None,
         str(phase1.get("detectedAsset") or ""),
@@ -698,6 +749,17 @@ def run_generation_phase(
         phase1_ms=phase1_ms,
         route_mode=ctx.route_mode,
     )
+    recapture_applied = join_and_apply_recapture(
+        response, ctx.recapture_job, request_id=ctx.request_id
+    )
+    if ctx.recapture_job is not None:
+        logger.step(
+            "recapture",
+            applied=recapture_applied,
+            enforce=config.recapture_enforce(),
+            imageReadability=response.get("imageReadability"),
+            cues=response.get("_recaptured"),
+        )
     if err:
         return GenerationResult(
             ok=False,

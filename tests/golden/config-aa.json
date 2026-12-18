@@ -50,6 +50,6 @@
  "pinecone_timeout_sec()": 6.0,
  "prompt_cache_hoist()": true,
  "prompt_hot_reload()": false,
- "separate_field_extraction_enabled()": false,
+ "separate_field_extraction_enabled()": true,
  "use_gemini()": true
 }

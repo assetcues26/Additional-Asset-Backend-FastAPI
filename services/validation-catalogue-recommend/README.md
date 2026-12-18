@@ -43,11 +43,11 @@ POST /api/validation_catalogue
 | B Name match | AssetName and/or Description present | Starts as soon as Phase 1 is ready (**gate** for other validations) |
 | B Tag match | TagNumber present **and** name passed (or name not requested) | Early Y on clear ZXing decode; else full tag; **N/A** if name failed |
 | C Pinecone | `INCLUDE_PINECONE_LOOKUP=true` **and** name passed (or name not requested) | Skipped as `pinecone_mode=skipped_name_fail` when name failed |
-| D Cost | Cost env rules **and** name passed (or name not requested) | validation cost reuse; **N/A** if name failed; FAIL → **ManualReview** only |
+| D Cost | Cost env rules **and** name passed (or name not requested) | validation cost reuse; skipped if name failed (`cost_check` is `null` in the response); FAIL → **ManualReview** only |
 
 If **neither** name nor description nor tag is provided → Stage B is skipped; Pinecone/cost can start after Phase 1.
 
-**Name-fail gate:** when name/description is sent and `NameDescriptionMatch` is not `Y`, tag match, cost check, and Pinecone selection are **not** sent to AI; match/check fields are returned as `N/A`. Settlement rules for stages that do run are unchanged.
+**Name-fail gate:** when name/description is sent and `NameDescriptionMatch` is not `Y`, tag match, cost check, and Pinecone selection are **not** sent to AI. Internally the skipped checks are marked `N/A`, but the response shows `null`: `cost_check`, the cost bands, `model_release_year`, `acquisition_date_valid`, the catalogue fields and `suggested_serial_no` are `null`, and `manual_review` is `false`. The tag comparison is not in the response. Settlement rules for stages that do run are unchanged.
 
 ### Pinecone when `NameDescriptionMatch == Y`
 
@@ -83,7 +83,10 @@ A request may carry `TaggingAI` (master switch) and five check flags, with the S
 - With the name check on, `AssetName` is required; with the cost check on, `AcquisitionCost` or `AcquisitionDate` is required (400 otherwise).
 - 400 texts are the reference's, in `detail`, e.g. `Request validation failed: : Value error, TaggingAI must be true when any check flag is enabled`.
 - With every check on, the answer is exactly what it was before the flags (pinned by `tests/test_vcr_check_flags.py`).
-- With `TaggingAI: true` both photos stay required. The name-fail gate (`N/A` for the tag and cost checks) applies only to
+- With `TaggingAI: true` at least one photo is required. With one photo, the single-photo policy
+  (`validation_catalogue/services/single_photo.py`) fails only the checks that need the missing photo,
+  deciding from the photo's content: a lone tag close-up or a frame with no asset fails name, catalogue,
+  condition and cost; an asset photo with no readable tag returns no tag. The name-fail gate (the tag and cost checks are skipped) applies only to
   checks that are on. With the catalogue off, the cost rules read the request's own `CategoryName`, `SubCategoryName`,
   `AssetClassName`, `MakeModel`, `MakeModelName` and `Model`, as the reference does (e.g. a Land & Building class is not judged on cost).
 
@@ -111,8 +114,8 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 
 | Key | Type | Required |
 |-----|------|----------|
-| `AssetImage` | File | Yes |
-| `BarcodeImage` | File | Yes |
+| `AssetImage` | File | 1 or 2 photos. The field is not the role |
+| `BarcodeImage` | File | The second photo, when there is one |
 | `CustomerId` | Text | Yes |
 | `AssetName` | Text | No |
 | `Description` | Text | No |
@@ -156,7 +159,8 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 | Guard | Default | Env override |
 |--------|---------|--------------|
 | Max request `Content-Length` | 25 MB | `MAX_REQUEST_BODY_BYTES` |
-| Max per-image bytes | 12 MB | `MAX_IMAGE_BYTES` |
+| Max per-image bytes | 1 MB | `MAX_IMAGE_BYTES` (cannot exceed the combined budget) |
+| Both images together | 1 MB | `MAX_COMBINED_IMAGE_BYTES` (cannot be raised above 1 MB) |
 | Min image bytes | 32 | `MIN_IMAGE_BYTES` |
 | Image magic (JPEG/PNG/GIF/WEBP/BMP) | required | — |
 | AssetName length | 500 | `MAX_ASSET_NAME_CHARS` |
@@ -200,6 +204,10 @@ Useful flags:
 | `PHASE2_IMAGE_ANALYSIS_MAX_CHARS` | `350` | Truncate analysis for Pinecone / name inject |
 | `SEPARATE_FIELD_EXTRACTION_ENABLED` | `false` | Serial number + employee name: `false` = rules added to the Phase 1 prompt (no extra call); `true` = own small Gemini call in parallel (Phase 1 prompt unchanged) |
 | `LLM_EXTRACTION_MSG_ENABLED` | `false` | `msg` wording for the serial / employee name: `false` = specific sentences built by code (no extra tokens); `true` = Gemini's own short note (max 20 words), with the code sentences as fallback |
+| `RECAPTURE_DETECTION_ENABLED` | `false` | Photo-of-photo LLM call (Azure App Setting). Off = no call / current behaviour |
+| `RECAPTURE_ENFORCE` | `false` | When detection is on: `false` = log only; `true` = set `imageReadability=E` on strong hits |
+| `RECAPTURE_MIN_CONFIDENCE` | `0.95` | Minimum confidence to count as a hit (precision-first) |
+| `RECAPTURE_TIMEOUT_SEC` | `8` | Join timeout; timeout → pass (never fail) |
 | `DEBUG_LOG_TO_FILE` | `true` | Write `debug/<request_id>.jsonl` |
 | `LOG_LEVEL` | `INFO` | Console verbosity |
 
@@ -221,18 +229,20 @@ uvicorn main:app --host 0.0.0.0 --port 8001 --reload --log-level info
 
 ## Response shape (public)
 
-Includes user echoes, LLM generation fields, match fields, joined catalogue ids/names, cost fields (`Cost`, `CostCheck`, bounds, `PredictedCost`), `ManualReview` / `ManualReviewReasons`, `MatchingRan` (incl. `cost`), `PineconeMode`, timings, `llm_usage`.
+Every `POST /api/validation_catalogue` response uses these field names. A header is not required. The response header is `X-Response-Format: integration`.
+
+The body uses: `customerid`, `assetclassname` / `assetclassid`, `categoryname` / `categoryid`, `subcategoryname` / `subcategoryid`, `makemodel` / `makemodelid`, `model` / `modelid`, `assetname`, `description`, `detectedAsset`, `detected_description`, `namedescriptionmatch`, `namedescriptionmatchpercent`, `reasoning`, `cost`, `acquisitiondate`, `currency`, `cost_lower_bound`, `cost_upper_bound`, `cost_acceptance_lower`, `cost_acceptance_upper`, `cost_range`, `cost_check` (`PASS` or `manual review required`, never `FAIL`), `model_release_year`, `acquisition_date_valid`, `condition`, `imageReadability` (`Y` or `E`) (same inner names: `grade`, `condition_score`, `overall_score`, `summary`, `damage_items`), `suggested_serial_no`, `suggested_user_name`, `msg`, `error`. The tag for the UI is `finaltagnumber` (decoded number, otherwise the OCR number) with `finaltagsource` (`decoded` or `detected`). Also `barcodereadability` (`Y`, `E`, or `NA`), `barcodeposition`, and `ocrconfidence` (only when the source is `ocr`). `imageReadability` is `Y` when the asset is visible and `E` when the photo shows nothing. Neither readability field uses `N`. There is no input tag and no `detectedtagnumbermatch`. Asset id, company id, and the other code's per-column match flags are not produced here.
 
 Does **not** expose raw Recommended* selection fields or redundant `AssetName` alias (use `UserAssetName` + `DetectedAsset`).  
-`TagNumber` public object: `decodedtagnumber`, `detectedtagnumber`, `tagnumbersource`, `barcodereadability`, `barcodeposition`.
+The public body does not include `detectedtagnumber` or `decodedtagnumber`.
 
 **Serial number and employee name** (read from the photos, not verified):
 
-- `SuggestedSerialNo`: the maker's serial number of the tagged asset (label, nameplate, the asset's own screen, or a handwritten note on the asset, next to S/N, Serial No., Serial Number, Service Tag and similar). Never a tag number: a value equal to Gemini's own Phase 1 tag reading or to the user-sent `TagNumber` becomes `null` (zxing's decode is not used for this check). When `NameDescriptionMatch` was checked and is not `Y`, it is `"N/A"`, because the photo may show a different asset.
+- `SuggestedSerialNo`: the maker's serial number of the tagged asset (label, nameplate, the asset's own screen, or a handwritten note on the asset, next to S/N, Serial No., Serial Number, Service Tag and similar). Never a tag number: a value equal to Gemini's own Phase 1 tag reading or to the user-sent `TagNumber` becomes `null` (zxing's decode is not used for this check). When `NameDescriptionMatch` was checked and is not `Y`, it is `null`, because the photo may show a different asset.
 - `SuggestedUserName`: names in English letters from employee ID cards or badges, then names handwritten on a note or sticker on the asset, joined with `", "`. Printed "Allotted to" / "Issued to" labels, desk nameplates and names on screens, papers or visiting cards are ignored. Still filled when the name check fails.
 - `msg`: specific sentences built by code from what Gemini reported (no extra tokens), or `null` when nothing needs checking (no names, one ID-card name, printed-label serial). Names first, then the serial, then "Please verify." Examples: "The ID card shows Ravi Kumar, but a handwritten note shows Anita Shah.", "Two ID cards were found: Ravi Kumar and Anita Shah.", "Employee name Anita Shah was read from a handwritten note.", "Handwritten notes show different names: A and B.", "Serial number 5CD1234ABC was read from a handwritten note.", "Serial number 5CD1234ABC was read from a screen."
-- With `LLM_EXTRACTION_MSG_ENABLED=true`, a due `msg` (handwritten, screen, several names) uses Gemini's own sentence (`extraction_note`, max 20 words) instead of the code sentences. Code still decides whether a `msg` appears, and falls back to the code sentences when the note is missing, too long, not plain English, or when code changed a value Gemini reported (serial dropped or `"N/A"`, a name skipped). The failure message below stays fixed.
-- Nothing found: all three are `null` (no `msg`). Extraction failed (the call failed after its retries, or with the switch off Phase 1's reply had none of the extraction keys): the fields are empty (`SuggestedSerialNo` stays `"N/A"` when the name check failed) and `msg` is "Serial number and employee name could not be read. Please check them manually." The rest of the response is not affected. With `SEPARATE_FIELD_EXTRACTION_ENABLED=false` (default) the rules are added to the Phase 1 prompt, so there is no extra call (their tokens are part of `llm_usage.by_phase.unified_phase1`). With `true` they come from one small extra Gemini call run in parallel with the main work (`timings_ms.field_extraction`, `timings_ms.field_extraction_wait`, `llm_usage.by_phase.field_extraction`).
+- With `LLM_EXTRACTION_MSG_ENABLED=true`, a due `msg` (handwritten, screen, several names) uses Gemini's own sentence (`extraction_note`, max 20 words) instead of the code sentences. Code still decides whether a `msg` appears, and falls back to the code sentences when the note is missing, too long, not plain English, or when code changed a value Gemini reported (serial dropped, a name skipped). The failure message below stays fixed.
+- Nothing found: all three are `null` (no `msg`). Extraction failed (the call failed after its retries, or with the switch off Phase 1's reply had none of the extraction keys): the fields are empty and `msg` is "Serial number and employee name could not be read. Please check them manually." The rest of the response is not affected. With `SEPARATE_FIELD_EXTRACTION_ENABLED=false` (default) the rules are added to the Phase 1 prompt, so there is no extra call (their tokens are part of `llm_usage.by_phase.unified_phase1`). With `true` they come from one small extra Gemini call run in parallel with the main work (`timings_ms.field_extraction`, `timings_ms.field_extraction_wait`, `llm_usage.by_phase.field_extraction`).
 
 ---
 

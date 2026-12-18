@@ -33,7 +33,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from additional_asset.core import config
+from additional_asset.services.image_service import require_combined_image_bytes
+from additional_asset.integration import (
+    SERVICE_VALIDATION,
+    format_field,
+    remember_integration,
+    echo_input_fields,
+    to_integration_response,
+)
 from additional_asset.utils.helpers import to_int_or_none
+from additional_asset.utils.input_fields import InputFields
 from validation_catalogue.core import config as vcr_config
 from validation_catalogue.core.check_flags import check_flag_input_rules, parse_check_flags
 from validation_catalogue.core.models import (
@@ -261,16 +270,34 @@ app.add_middleware(
 )
 
 
-def _error(request_id: str, code: str, detail: str, status: int = 400) -> JSONResponse:
+def _error(request: Request, request_id: str, code: str, detail: str, status: int = 400) -> JSONResponse:
     # Keep client-facing detail short; never echo raw bodies or secrets.
     safe_detail = str(detail or "")[:500]
-    body = {
-        "request_id": request_id,
-        "error": code,
-        "detail": safe_detail,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-    }
-    return JSONResponse(content=body, status_code=status)
+    body = to_integration_response(
+        SERVICE_VALIDATION,
+        {"request_id": request_id},
+        http_status=status,
+        error_code=code,
+        error_detail=safe_detail,
+    )
+    _apply_input_echo(request, body)
+    return JSONResponse(
+        content=body,
+        status_code=status,
+        headers={"X-Response-Format": "integration"},
+    )
+
+
+def _apply_input_echo(request: Request, body: dict[str, Any]) -> None:
+    items = getattr(request.state, "input_echo", None)
+    if items:
+        echo_input_fields(body, items)
+
+
+def _optional_image(value: Any, field: str) -> bytes:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return b""
+    return _decode_b64_image(value, field)
 
 
 def _decode_b64_image(value: Any, field: str) -> bytes:
@@ -340,74 +367,75 @@ async def _parse_multipart(request: Request) -> ValidationCatalogueRequest:
     _guard_request_size(request)
 
     form = await request.form()
+    request.state.input_echo = list(form.multi_items())
+    remember_integration(request, format_field(request.state.input_echo))
     flags = parse_check_flags(form.multi_items())
-    asset_file = form.get("assetimage") or form.get("AssetImage")
-    barcode_file = form.get("barcodeimage") or form.get("BarcodeImage")
-    if flags.requires_ai:  # TaggingAI=false: the photos are neither needed nor read
-        if asset_file is None:
-            raise ValueError("Missing required field: assetimage")
-        if barcode_file is None:
-            raise ValueError("Missing required field: barcodeimage")
+    fields = InputFields(form.multi_items())  # field names in any case, with or without underscores
+    asset_file = fields.get("assetimage")
+    barcode_file = fields.get("barcodeimage")
 
     customerid = validate_positive_id(
-        to_int_or_none(form.get("customerid") or form.get("CustomerId")),
+        to_int_or_none(fields.get("customerid")),
         field="customerid",
         required=True,
     )
     categoryid = validate_positive_id(
-        to_int_or_none(form.get("categoryid") or form.get("CategoryId")),
+        to_int_or_none(fields.get("categoryid")),
         field="categoryid",
     )
     assetclassid = validate_positive_id(
-        to_int_or_none(form.get("assetclassid") or form.get("AssetClassId")),
+        to_int_or_none(fields.get("assetclassid")),
         field="assetclassid",
     )
 
+    asset_image_bytes = (await _file_bytes(asset_file, field="assetimage")) if flags.requires_ai and asset_file is not None else b""
+    barcode_image_bytes = (
+        (await _file_bytes(barcode_file, field="barcodeimage")) if flags.requires_ai and barcode_file is not None else b""
+    )
+    if flags.requires_ai and not asset_image_bytes and not barcode_image_bytes:
+        raise ValueError("At least one of AssetImage or BarcodeImage is required")
+
     req = ValidationCatalogueRequest(
-        asset_image_bytes=(await _file_bytes(asset_file, field="assetimage")) if flags.requires_ai else b"",
-        barcode_image_bytes=(await _file_bytes(barcode_file, field="barcodeimage")) if flags.requires_ai else b"",
+        asset_image_bytes=asset_image_bytes,
+        barcode_image_bytes=barcode_image_bytes,
         customerid=customerid,  # type: ignore[arg-type]
         asset_name=sanitize_text(
-            form.get("assetname") or form.get("AssetName"),
+            fields.get("assetname"),
             field="AssetName",
             max_chars=MAX_ASSET_NAME_CHARS,
         ),
         description=sanitize_text(
-            form.get("description") or form.get("Description"),
+            fields.get("description"),
             field="Description",
             max_chars=MAX_DESCRIPTION_CHARS,
         ),
         tag_number=sanitize_text(
-            form.get("tagnumber")
-            or form.get("TagNumber")
-            or form.get("barcode")
-            or form.get("Barcode"),
+            fields.get("tagnumber", "barcode"),
             field="TagNumber",
             max_chars=MAX_TAG_NUMBER_CHARS,
         ),
         categoryid=categoryid,
         assetclassid=assetclassid,
         cost=parse_optional_cost(
-            form.get("cost") or form.get("Cost") or form.get("AcquisitionCost")
+            fields.get("cost", "acquisitioncost")
         ),
         acquisition_date=parse_optional_acquisition_date(
-            form.get("acquisitiondate")
-            or form.get("AcquisitionDate")
-            or form.get("acquisition_date")
+            fields.get("acquisitiondate")
         ),
         currency=parse_optional_currency(
-            form.get("currency") or form.get("Currency")
+            fields.get("currency")
         ),
         source="multipart",
         flags=flags,
-        declared_categoryname=_declared_text(form.get("categoryname") or form.get("CategoryName")),
-        declared_subcategoryname=_declared_text(form.get("subcategoryname") or form.get("SubCategoryName")),
-        declared_assetclassname=_declared_text(form.get("assetclassname") or form.get("AssetClassName")),
-        declared_makemodel=_declared_text(form.get("makemodel") or form.get("MakeModel")),
-        declared_makemodelname=_declared_text(form.get("makemodelname") or form.get("MakeModelName")),
-        declared_model=_declared_text(form.get("model") or form.get("Model")),
+        declared_categoryname=_declared_text(fields.get("categoryname")),
+        declared_subcategoryname=_declared_text(fields.get("subcategoryname")),
+        declared_assetclassname=_declared_text(fields.get("assetclassname")),
+        declared_makemodel=_declared_text(fields.get("makemodel")),
+        declared_makemodelname=_declared_text(fields.get("makemodelname")),
+        declared_model=_declared_text(fields.get("model")),
     )
     check_flag_input_rules(flags, asset_name=req.asset_name, cost=req.cost, acquisition_date=req.acquisition_date)
+    require_combined_image_bytes(req.asset_image_bytes, req.barcode_image_bytes)
     return req
 
 
@@ -422,16 +450,17 @@ async def _parse_json(request: Request) -> ValidationCatalogueRequest:
         raise ValueError(f"Invalid JSON body: {exc}") from exc
     if not isinstance(body, dict):
         raise ValueError("JSON body must be an object")
-    # Shallow key-count guard against absurd objects.
+    # Shallow key-count guard against absurd objects. Before the echo is recorded, so its 400 stays small.
     if len(body) > 64:
         raise ValueError("JSON body has too many fields")
+    request.state.input_echo = list(body.items())
+    remember_integration(request, format_field(request.state.input_echo))
     flags = parse_check_flags(body.items())
 
+    fields = InputFields(body.items())  # field names in any case, with or without underscores
+
     def pick(*keys: str) -> Any:
-        for k in keys:
-            if k in body and body[k] is not None:
-                return body[k]
-        return None
+        return fields.get(*keys)
 
     customerid = validate_positive_id(
         to_int_or_none(pick("customerid", "CustomerId")),
@@ -447,14 +476,20 @@ async def _parse_json(request: Request) -> ValidationCatalogueRequest:
         field="assetclassid",
     )
 
+    # TaggingAI=false: the photos are neither needed nor read.
+    # A check can run on whichever photo was sent. Only neither photo is a 400.
+    asset_image_bytes = (
+        _optional_image(pick("assetimage", "AssetImage"), "assetimage") if flags.requires_ai else b""
+    )
+    barcode_image_bytes = (
+        _optional_image(pick("barcodeimage", "BarcodeImage"), "barcodeimage") if flags.requires_ai else b""
+    )
+    if flags.requires_ai and not asset_image_bytes and not barcode_image_bytes:
+        raise ValueError("At least one of AssetImage or BarcodeImage is required")
+
     req = ValidationCatalogueRequest(
-        # TaggingAI=false: the photos are neither needed nor read.
-        asset_image_bytes=(
-            _decode_b64_image(pick("assetimage", "AssetImage"), "assetimage") if flags.requires_ai else b""
-        ),
-        barcode_image_bytes=(
-            _decode_b64_image(pick("barcodeimage", "BarcodeImage"), "barcodeimage") if flags.requires_ai else b""
-        ),
+        asset_image_bytes=asset_image_bytes,
+        barcode_image_bytes=barcode_image_bytes,
         customerid=customerid,  # type: ignore[arg-type]
         asset_name=sanitize_text(
             pick("assetname", "AssetName"),
@@ -488,6 +523,7 @@ async def _parse_json(request: Request) -> ValidationCatalogueRequest:
         declared_model=_declared_text(pick("model", "Model")),
     )
     check_flag_input_rules(flags, asset_name=req.asset_name, cost=req.cost, acquisition_date=req.acquisition_date)
+    require_combined_image_bytes(req.asset_image_bytes, req.barcode_image_bytes)
     return req
 
 
@@ -519,10 +555,10 @@ async def validation_catalogue(request: Request) -> JSONResponse:
         parsed = await _parse_request(request)
     except ValueError as exc:
         logging.warning("[%s] payload validation failed: %s", request_id, exc)
-        return _error(request_id, "PAYLOAD_VALIDATION_FAILED", str(exc), 400)
+        return _error(request, request_id, "PAYLOAD_VALIDATION_FAILED", str(exc), 400)
     except Exception as exc:
         logging.exception("[%s] parse failed", request_id)
-        return _error(request_id, "PAYLOAD_VALIDATION_FAILED", "Unable to parse request", 400)
+        return _error(request, request_id, "PAYLOAD_VALIDATION_FAILED", "Unable to parse request", 400)
 
     logging.info(
         "[%s] parsed source=%s customerid=%s has_name=%s has_desc=%s has_tag=%s "
@@ -568,10 +604,18 @@ async def validation_catalogue(request: Request) -> JSONResponse:
             err,
             f"debug/{request_id}.jsonl" if config.debug_log_to_file() else None,
         )
-        return JSONResponse(content=to_external_response(result), status_code=status)
+        body = to_integration_response(
+            SERVICE_VALIDATION, to_external_response(result), http_status=status
+        )
+        _apply_input_echo(request, body)
+        return JSONResponse(
+            content=body,
+            status_code=status,
+            headers={"X-Response-Format": "integration"},
+        )
     except Exception as exc:
         logging.exception("[%s] unhandled", request_id)
-        return _error(request_id, "INTERNAL_SERVER_ERROR", "Internal server error", 500)
+        return _error(request, request_id, "INTERNAL_SERVER_ERROR", "Internal server error", 500)
 
 
 @app.get("/api/health")
@@ -600,6 +644,7 @@ async def health() -> JSONResponse:
         "limits": {
             "max_request_body_bytes": MAX_REQUEST_BODY_BYTES,
             "max_image_bytes": MAX_IMAGE_BYTES,
+            "max_combined_image_bytes": 1024 * 1024,
             "max_asset_name_chars": MAX_ASSET_NAME_CHARS,
             "max_description_chars": MAX_DESCRIPTION_CHARS,
             "max_tag_number_chars": MAX_TAG_NUMBER_CHARS,

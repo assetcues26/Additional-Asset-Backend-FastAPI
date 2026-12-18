@@ -298,6 +298,11 @@ def debug_log_dir() -> str:
 
 
 # --- Prompts ---
+def output_allowed_characters_enabled() -> bool:
+    """When true (default): strip response chars outside the consumer DB allow-list."""
+    return _bool("OUTPUT_ALLOWED_CHARACTERS_ENABLED", "true")
+
+
 def prompt_hot_reload() -> bool:
     return _bool("PROMPT_HOT_RELOAD", "false")
 
@@ -333,15 +338,37 @@ def blind_view_enabled() -> bool:
     return _bool("BLIND_VIEW_ENABLED", "true")
 
 
+# --- Photo-of-photo / recapture (Azure App Settings; default OFF) ---
+def recapture_detection_enabled() -> bool:
+    """Master switch. false → skip the LLM call (current behaviour). Azure: RECAPTURE_DETECTION_ENABLED."""
+    return _bool("RECAPTURE_DETECTION_ENABLED", "false")
+
+
+def recapture_enforce() -> bool:
+    """When detection is on: false → log only; true → set imageReadability=E. Azure: RECAPTURE_ENFORCE."""
+    return _bool("RECAPTURE_ENFORCE", "false")
+
+
+def recapture_min_confidence() -> float:
+    """Minimum model confidence to count as a hit. Default 0.95 (precision-first)."""
+    return _float("RECAPTURE_MIN_CONFIDENCE", 0.95)
+
+
+def recapture_timeout_sec() -> float:
+    """Join timeout for the parallel recapture call; timeout → unknown → pass."""
+    return _float("RECAPTURE_TIMEOUT_SEC", 8.0)
+
+
 # --- Serial number + employee name extraction ---
 def separate_field_extraction_enabled() -> bool:
     """Where SuggestedSerialNo / SuggestedUserName are read from the photos.
 
-    False (default): the rules are appended to the Phase 1 prompt (no extra call).
-    True: one small extra Gemini call with both photos, run in parallel with the main
-    work; the Phase 1 prompt is left exactly as before.
+    True (default): one small extra Gemini call with both photos, run in parallel with
+    the main work; the Phase 1 prompt is left without the extraction section.
+    False: the rules are appended to the Phase 1 prompt (no extra call; keys can be
+    omitted under token pressure).
     """
-    return _bool("SEPARATE_FIELD_EXTRACTION_ENABLED", "false")
+    return _bool("SEPARATE_FIELD_EXTRACTION_ENABLED", "true")
 
 
 def llm_extraction_msg_enabled() -> bool:

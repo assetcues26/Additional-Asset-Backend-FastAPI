@@ -10,7 +10,11 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Any
 
 from additional_asset.core import config
-from additional_asset.core.models import AdditionalAssetRequest, empty_response
+from additional_asset.core.models import (
+    TAG_OUTPUT_KEYS,
+    AdditionalAssetRequest,
+    empty_response,
+)
 from additional_asset.prompts.builders import (
     build_field_extraction_phase1_section,
     build_pinecone_selection_prompt,
@@ -33,10 +37,13 @@ from additional_asset.services.field_extraction import (
 from additional_asset.services.gemini_client import call_llm_with_retry, get_shared_models
 from additional_asset.services.image_service import bytes_to_b64, prepare_image_bytes
 from additional_asset.services.pinecone_service import (
-    candidate_for_pick,
     ids_from_candidate,
-    makemodel_is_blank,
     query_pinecone_masterdata,
+    resolve_masterdata_selection,
+)
+from additional_asset.services.recapture_check import (
+    join_and_apply_recapture,
+    start_recapture_if_enabled,
 )
 from additional_asset.services.tag_merge import merge_tag_fields, order_decoded_prefer_tag_like
 from additional_asset.services.view_classifier import ViewClassification, pick_asset_and_tag_slots
@@ -51,6 +58,7 @@ from additional_asset.utils.token_usage import (
 from additional_asset.utils.vision_type_filter import (
     filter_pinecone_candidates_by_vision,
     join_vision_texts,
+    should_refuse_master_selection,
 )
 
 
@@ -152,6 +160,7 @@ def _apply_field_extraction(
             [(phase1 or {}).get("detectedtagnumber")],
             failed=failed,
             use_llm_note=llm_note,
+            phase1=phase1 if isinstance(phase1, dict) else None,
         )
         response.update(fields)
     except Exception as exc:
@@ -217,6 +226,10 @@ def _run_additional_asset_inner(
     t_all: float,
     response: dict[str, Any],
 ) -> dict[str, Any]:
+    run_tag = req.run_tag_logic
+    # Only set when the client sent TagNumberCheck. Absent → omit key (legacy msg behaviour).
+    if req.tag_number_check is not None:
+        response["_msg_tag_check"] = req.tag_number_check
     logger.step(
         "entry",
         source=req.source,
@@ -230,6 +243,10 @@ def _run_additional_asset_inner(
         cost_recommendation=config.cost_recommendation_enabled(),
         phase1_content_route=config.phase1_content_route_enabled(),
         blind_view=config.blind_view_enabled(),
+        recapture_detection=config.recapture_detection_enabled(),
+        recapture_enforce=config.recapture_enforce(),
+        tag_number_check=req.tag_number_check,
+        run_tag_logic=run_tag,
     )
 
     vision_model, text_model = get_shared_models()
@@ -272,6 +289,14 @@ def _run_additional_asset_inner(
     # Keep originals for zxing (better decode range)
     asset_orig_b64 = bytes_to_b64(req.asset_image_bytes)
     barcode_orig_b64 = bytes_to_b64(req.barcode_image_bytes)
+
+    # Photo-of-photo: parallel with phase1 when RECAPTURE_DETECTION_ENABLED (default off).
+    recapture_job = start_recapture_if_enabled(
+        model,
+        asset_b64=asset_b64,
+        barcode_b64=barcode_b64,
+        request_id=request_id,
+    )
 
     # --- Serial number + employee name ---
     # Switch off (default): the rules go into the Phase 1 prompt. Switch on: own small call with
@@ -375,13 +400,16 @@ def _run_additional_asset_inner(
                 )
                 return result, round((time.perf_counter() - t_p) * 1000, 2)
 
-            pool = ThreadPoolExecutor(max_workers=2)
+            pool = ThreadPoolExecutor(max_workers=2 if run_tag else 1)
             t_parallel_start = time.perf_counter()
-            fut_zxing = pool.submit(_zxing_barcode_only)
+            if run_tag:
+                fut_zxing = pool.submit(_zxing_barcode_only)
+                zxing_mode = "barcode_slot_only"
+            else:
+                logger.step("zxing", skipped=True, reason="TagNumberCheck=false")
             fut_phase1 = pool.submit(_phase1_content_route)
             phase1, phase1_ms = fut_phase1.result()
             timings["unified_phase1"] = phase1_ms
-            zxing_mode = "barcode_slot_only"
         else:
             # --- Legacy path: after route, zxing ∥ Phase 1 → Pinecone ---
             views: dict[str, str] = {}
@@ -459,10 +487,13 @@ def _run_additional_asset_inner(
                     )
                 return codes, round((time.perf_counter() - t_z) * 1000, 2)
 
-            pool = ThreadPoolExecutor(max_workers=1)
-            t_parallel_start = time.perf_counter()
-            fut_zxing = pool.submit(_zxing_routed)
-            zxing_mode = "routed_tag_then_asset_backup"
+            if run_tag:
+                pool = ThreadPoolExecutor(max_workers=1)
+                t_parallel_start = time.perf_counter()
+                fut_zxing = pool.submit(_zxing_routed)
+                zxing_mode = "routed_tag_then_asset_backup"
+            else:
+                logger.step("zxing", skipped=True, reason="TagNumberCheck=false")
 
             t0 = time.perf_counter()
             prompt = build_unified_phase1_prompt()
@@ -499,6 +530,7 @@ def _run_additional_asset_inner(
 
         if phase1.get("error"):
             zxing_cancel.set()  # R-009: a failed request no longer waits for the barcode decode
+            join_and_apply_recapture(response, recapture_job, request_id=request_id)
             logger.step("unified_phase1", latency_ms=phase1_ms, error=phase1.get("error"))
             response["error"] = f"PHASE1_FAILED: {phase1.get('error')}"
             timings["total"] = round((time.perf_counter() - t_all) * 1000, 2)
@@ -508,6 +540,12 @@ def _run_additional_asset_inner(
         response["imageAnalysis"] = phase1.get("imageAnalysis")
         response["detectedAsset"] = phase1.get("detectedAsset")
         response["detected_description"] = phase1.get("detected_description")
+        if phase1.get("imageReadability") is not None:
+            response["imageReadability"] = phase1.get("imageReadability")
+        if run_tag:
+            for key in ("barcodeposition", "barcodereadability"):
+                if key in phase1 and response.get(key) is None:
+                    response[key] = phase1.get(key)
         response["condition"] = normalize_condition(
             phase1.get("condition") if isinstance(phase1.get("condition"), dict) else None,
             str(phase1.get("detectedAsset") or ""),
@@ -529,6 +567,19 @@ def _run_additional_asset_inner(
             else None,
             tag_pending=True,
         )
+
+        # Strict photo-of-photo gate (env-gated; fail-open on doubt).
+        recapture_applied = join_and_apply_recapture(
+            response, recapture_job, request_id=request_id
+        )
+        if recapture_job is not None:
+            logger.step(
+                "recapture",
+                applied=recapture_applied,
+                enforce=config.recapture_enforce(),
+                imageReadability=response.get("imageReadability"),
+                cues=response.get("_recaptured"),
+            )
 
         # --- Cost recommendation ∥ Pinecone (after Phase 1; does not wait for zxing) ---
         # COST_RECOMMENDATION_ENABLED=false → skip entirely (existing latency / fields null).
@@ -654,21 +705,35 @@ def _run_additional_asset_inner(
                     if selection.get("error"):
                         logger.step("pinecone_select", latency_ms=sel_ms, error=selection.get("error"))
                     else:
-                        blank_mm = makemodel_is_blank(selection.get("recommendedmakemodel"))
-                        # Hierarchy: null subcategory → null both; blank/unjoinable makemodel → keep sub
-                        if not str(selection.get("recommendedsubcategory") or "").strip():
+                        pick, ids, blank_mm, selection = resolve_masterdata_selection(
+                            candidates,
+                            selection,
+                            vision_text=vision_text or detected_asset or None,
+                        )
+                        refuse_reason = should_refuse_master_selection(
+                            vision_text=vision_text or detected_asset or "",
+                            category=selection.get("recommendedcategory"),
+                            subcategory=selection.get("recommendedsubcategory"),
+                            makemodel=selection.get("recommendedmakemodel"),
+                            model=selection.get("recommendedmodel"),
+                        )
+                        if refuse_reason:
+                            selection = {
+                                "recommendedcategory": None,
+                                "recommendedsubcategory": None,
+                                "recommendedmakemodel": None,
+                                "recommendedmodel": None,
+                            }
                             pick = None
                             ids = ids_from_candidate(None)
-                        else:
-                            pick = candidate_for_pick(candidates, selection)
-                            if pick is None and not blank_mm:
-                                # Claimed makemodel not in filtered list — keep subcategory, drop mm
-                                pick = candidate_for_pick(
-                                    candidates,
-                                    {**selection, "recommendedmakemodel": None},
-                                )
-                                blank_mm = True
-                            ids = ids_from_candidate(pick, clear_makemodel=blank_mm)
+                            blank_mm = True
+                            logger.step("pinecone_select_cleared", reason=refuse_reason)
+                        response["recommendedcategory"] = selection.get("recommendedcategory")
+                        response["recommendedsubcategory"] = selection.get(
+                            "recommendedsubcategory"
+                        )
+                        response["recommendedmakemodel"] = selection.get("recommendedmakemodel")
+                        response["recommendedmodel"] = selection.get("recommendedmodel")
                         _apply_masterdata_join(response, req, ids)
                         logger.step(
                             "pinecone_select",
@@ -682,6 +747,7 @@ def _run_additional_asset_inner(
                             joined_ids=ids,
                             pick_found=bool(pick),
                             makemodel_cleared=blank_mm,
+                            refused=refuse_reason,
                         )
         finally:
             # Soft-join cost: never raise into the main path; leave fields null on failure.
@@ -710,9 +776,13 @@ def _run_additional_asset_inner(
                         cost_lower_bound=cost_result.cost_lower_bound,
                         cost_upper_bound=cost_result.cost_upper_bound,
                         cost_range=cost_result.cost_range,
+                        predicted_cost=cost_result.predicted_cost,
                         currency=cost_result.currency,
                         identified_model=cost_result.identified_model,
+                        asset_class=cost_result.asset_class_detected,
                         valuation_confidence=cost_result.valuation_confidence,
+                        cost_reasoning=cost_result.cost_reasoning,
+                        model_end_year=cost_result.model_end_year,
                     )
             if cost_pool is not None:
                 cost_pool.shutdown(wait=False)
@@ -758,9 +828,19 @@ def _run_additional_asset_inner(
                 ],
             )
 
-        tag_fields = merge_tag_fields(phase1, decoded)
-        response.update(tag_fields)
-        logger.step("tag_merge", tag=tag_fields)
+        if run_tag:
+            tag_fields = merge_tag_fields(phase1, decoded)
+            response.update(tag_fields)
+            logger.step("tag_merge", tag=tag_fields)
+        else:
+            for key in TAG_OUTPUT_KEYS:
+                response[key] = None
+            logger.step(
+                "tag_merge",
+                skipped=True,
+                reason="TagNumberCheck=false",
+                cleared=list(TAG_OUTPUT_KEYS),
+            )
 
         # After the tag merge, so a serial equal to the tag number can be dropped.
         _apply_field_extraction(

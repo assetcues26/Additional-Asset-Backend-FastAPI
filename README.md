@@ -21,7 +21,7 @@ services answer, and a watchdog restarts a service that stops answering for ~60 
 
 The gateway does not change any request/response contract: clients only change the host name.
 Note that the imported feature branches themselves add three response keys to both services
-(`SuggestedSerialNo`, `SuggestedUserName`, `msg`) compared with the services' main branches.
+(`suggested_serial_no`, `suggested_user_name`, `msg`) compared with the services' main branches.
 Both repos' git histories are preserved in this repo (subtree merge commits).
 
 ## Why two processes behind a gateway (not one FastAPI app)
@@ -90,7 +90,7 @@ One setting switches every text and vision call in both services:
   `INCLUDE_PINECONE_LOOKUP=true`, whatever the provider.
 - Both providers go through the same retry loops. Call caps, backoff, the JSON retry note, VCR's
   circuit breaker and JSON fallback, and token accounting (including cached tokens) work the same
-  way, and API responses report `llm_provider`: `"gemini"` or `"openai"`.
+  way, and the health routes report `llm_provider`: `"gemini"` or `"openai"`.
 - OpenAI settings (all optional except key and model; see [.env.example](.env.example)):
   `OPENAI_TEXT_MODEL_NAME`, `OPENAI_BASE_URL` (Azure OpenAI v1 endpoint or a compatible server),
   `OPENAI_REASONING_EFFORT`, `OPENAI_IMAGE_DETAIL` (default `high`), `OPENAI_CALL_TIMEOUT_SEC`
@@ -105,7 +105,7 @@ One setting switches every text and vision call in both services:
   `prompt_cache_key` `<service>-<call>` (`OPENAI_PROMPT_CACHE_KEY=false` turns it off), and the long
   hoisted prompts (VCR's name match and cost check) mark their static part with an explicit cache
   breakpoint, the same prefix Gemini caches explicitly (`OPENAI_CACHE_BREAKPOINTS`). Cached tokens
-  show in each response's `llm_usage.cached_tokens`, and every reply logs a line
+  show in each request's `llm_usage` log line (`cached_tokens`), and every reply logs a line
   `openai reply label=… tier=… prompt=… cached=… cache_write=…`. Optional:
   `OPENAI_PROMPT_CACHE_RETENTION=24h`.
 - Gemini-only features turn off under OpenAI: VCR's industrial photo decision and vision
@@ -196,16 +196,20 @@ and Pinecone are faked, so nothing leaves the machine):
    that Key Vault and give the Web App's managed identity "Key Vault Secrets User" on it.
 4. **Health check path**: `/readyz` (not `/api/health`: a configuration error would otherwise
    make Azure pull or replace every instance; `/api/health` is for the smoke test and monitoring)
-5. **Deploy** (zip deploy, from the repo root):
+5. **Deploy** (zip deploy, from the repo root, **from a commit**):
 
    ```bash
-   git archive --format=zip -o app.zip HEAD
+   python deploy/make_deploy_zip.py -o app.zip      # refuses while runtime files have uncommitted changes
    az webapp config set -g <rg> -n <app> --startup-file "python -m gateway.launcher"
-   az webapp deploy -g <rg> -n <app> --src-path app.zip --type zip
+   az webapp deploy -g <rg> -n <app> --src-path app.zip --type zip --track-status true
    ```
 
-   `git archive` ships only tracked files — no `.venv`, `.env` or `debug/`.
-6. **Smoke test**: `GET https://<app>.azurewebsites.net/api/health` → `"status": "healthy"`,
+   The zip holds the committed runtime files plus `BUILD_INFO.json` (commit, branch, dirty flag, build
+   time); it never holds `.env`, `.venv`, `debug/` or caches. `--allow-dirty` builds an uncommitted tree
+   for a quick experiment, and marks the build `"dirty": true`. (`git archive --format=zip -o app.zip HEAD`
+   also works, without the build stamp.)
+6. **Smoke test**: `GET https://<app>.azurewebsites.net/api/health` → `"build": {"commit": ...}` is the commit you
+   deployed, `"status": "healthy"`,
    both services healthy and `preflight.*.status == "ok"` (the provider's key is valid and every
    model id exists, index dimension matches `EMBEDDING_DIMENSION`). If it says `misconfigured`, see the
    reasons in Log stream (`preflight vcr/aa: ...`) or run `python -m gateway.preflight` over SSH.
@@ -216,6 +220,28 @@ Notes:
   independently, deploy the same repo to two Web Apps on the same plan (startup command
   `cd services/<name> && uvicorn main:app --host 0.0.0.0 --port 8000`) and route by path with
   Front Door / APIM — the code needs no change.
+
+## Testing
+
+```bash
+.venv/Scripts/python -m pytest -q          # Windows; .venv/bin/python on Linux/macOS
+```
+
+Every test is offline: OpenAI, Gemini and Pinecone are faked, the services' `.env` files are not loaded, and
+nothing is billed (`tests/conftest.py` puts `packages/` on the path for in-process tests). The golden files in
+`tests/golden/` pin answers and model calls; re-record one only for an intended, documented behaviour change.
+
+`scripts/smoke_serial_hierarchy.py` and `scripts/_smoke_extra3.py` send real photos through a running gateway,
+so every request is billed: they refuse to send without `--yes-paid`, and refuse a non-local `--base` without
+`--allow-remote`.
+
+## Contract
+
+`INTEGRATION.md` (both routes, request and response) and `BACKEND_INTEGRATION_GUIDE.md` (field-by-field, for
+the backend team). Highlights: input names in any case or with underscores; the validation route's six check
+flags (`services/validation-catalogue-recommend/README.md`); one or two photos (with one, the checks that need
+the missing photo fail, decided from the photo's content); at most 1 MB of photos per request; non-photo inputs
+are echoed back as plain values within limits (64 fields, 16,000 characters).
 
 ## Layout
 
@@ -229,4 +255,3 @@ services/additional-asset/                 AA
 tests/              gateway, deploy and service tests (golden files: tests/golden/)
 requirements.txt    union of both services' pins (+ openai for LLM_PROVIDER=openai)
 ```
-

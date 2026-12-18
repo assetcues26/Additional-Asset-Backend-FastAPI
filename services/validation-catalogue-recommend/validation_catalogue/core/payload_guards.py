@@ -20,7 +20,9 @@ def _int_env(name: str, default: int) -> int:
 
 # --- Limits (overridable via env; defaults sized for mobile photos + headroom) ---
 MAX_REQUEST_BODY_BYTES = _int_env("MAX_REQUEST_BODY_BYTES", 25 * 1024 * 1024)  # 25 MB
-MAX_IMAGE_BYTES = _int_env("MAX_IMAGE_BYTES", 12 * 1024 * 1024)  # 12 MB per image
+# One photo cannot be larger than the combined 1 MB budget. Env may only lower that.
+_COMBINED_IMAGE_CAP = 1024 * 1024
+MAX_IMAGE_BYTES = min(_int_env("MAX_IMAGE_BYTES", _COMBINED_IMAGE_CAP), _COMBINED_IMAGE_CAP)
 MAX_ASSET_NAME_CHARS = _int_env("MAX_ASSET_NAME_CHARS", 500)
 MAX_DESCRIPTION_CHARS = _int_env("MAX_DESCRIPTION_CHARS", 2000)
 MAX_TAG_NUMBER_CHARS = _int_env("MAX_TAG_NUMBER_CHARS", 128)

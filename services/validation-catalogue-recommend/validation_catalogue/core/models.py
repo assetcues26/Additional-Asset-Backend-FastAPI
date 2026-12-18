@@ -114,6 +114,7 @@ RESPONSE_KEYS = (
     "detectedtagnumbers",
     "barcodereadability",
     "barcodeposition",
+    "imageReadability",
     "tag_number_status",
     "multiplebarcodesdetected",
     # Stage B — matching (validation)
@@ -227,6 +228,7 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
             "barcodereadability": internal.get("barcodereadability"),
             "barcodeposition": internal.get("barcodeposition"),
         },
+        "ImageReadability": internal.get("imageReadability"),
         # Matching (validation)
         "NameDescriptionMatch": internal.get("namedescriptionmatch"),
         "NameDescriptionMatchPercent": internal.get("namedescriptionmatchpercent"),
@@ -258,6 +260,8 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "CostLowerBound": internal.get("cost_lower_bound"),
         "CostUpperBound": internal.get("cost_upper_bound"),
         "CostRange": internal.get("cost_range"),
+        "CostAcceptanceLower": internal.get("cost_acceptance_lower"),
+        "CostAcceptanceUpper": internal.get("cost_acceptance_upper"),
         "PredictedCost": internal.get("predicted_cost"),
         "ManualReview": internal.get("manual_review"),
         "ManualReviewReasons": internal.get("manual_review_reasons") or [],
@@ -271,4 +275,15 @@ def to_external_response(internal: dict[str, Any]) -> dict[str, Any]:
         "timings_ms": internal.get("timings_ms"),
         "llm_usage": internal.get("llm_usage"),
         "error": internal.get("error"),
+        # Private msg hints (consumed by the integration formatter, then dropped)
+        "_MsgAssetPhoto": internal.get("_msg_asset_photo"),
+        "_MsgBarcodePhoto": internal.get("_msg_barcode_photo"),
+        "_MsgTagCheck": internal.get("_msg_tag_check"),
+        "_MsgAssetSideCheck": internal.get("_msg_asset_side_check"),
+        "_MissingPhoto": internal.get("_missing_photo"),
+        **(
+            {"_Recaptured": internal["_recaptured"]}
+            if internal.get("_recaptured")
+            else {}
+        ),
     }

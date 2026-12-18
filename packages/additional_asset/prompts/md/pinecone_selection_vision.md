@@ -18,6 +18,9 @@ LEVEL 1 — SUBCATEGORY (asset type)
 - YES → you MUST keep a fitting subcategory. Do NOT null subcategory because the exact model, size, or variant is unclear.
 - NO (every candidate is a different type, e.g. vision laptop vs only phones/chairs) → null ALL fields, recommendation_confidence 0.
 - Spelling variants of the same type count as the same type (LAPTOP / LAPTOPS, DESKTOP / DESKTOPS).
+- Missing brand or model in the candidate list is NOT a Level-1 failure. If the type matches, keep
+  subcategory (and category); set makemodel and model null. Never null subcategory only because
+  HP Victus / a rare model is absent while other laptop rows exist.
 
 LEVEL 2 — MAKEMODEL (only among rows whose subcategory passed Level 1)
 Pick the most specific makemodel the vision identity supports, in this order:

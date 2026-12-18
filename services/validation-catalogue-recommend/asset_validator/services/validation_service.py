@@ -1720,7 +1720,7 @@ def _tag_check_messages(output: dict) -> list[str]:
             )
         else:
             messages.append(
-                "Tag/barcode photo not provided — only an asset photo was uploaded, so "
+                "Tag/barcode photo not provided - only an asset photo was uploaded, so "
                 "the tag number could not be verified."
             )
     else:
@@ -1815,7 +1815,7 @@ def build_failure_msg(
         # tell this customer their asset photo "could not be used" when none was sent.
         if output.get("_asset_photo_kind") == ASSET_PHOTO_TAG_ONLY:
             return _with_tag_result(
-                "Asset photo not provided — only a tag/barcode close-up was uploaded, so "
+                "Asset photo not provided - only a tag/barcode close-up was uploaded, so "
                 "the asset name, make/model, condition and cost could not be verified. "
                 "Please add a photo showing the whole asset.",
                 output, enabled,
@@ -1834,7 +1834,7 @@ def build_failure_msg(
         # them to re-upload the same unusable file. Say which situation it actually is.
         if output.get("_asset_image_provided"):
             text = (
-                "The uploaded asset photo could not be used — no asset is visible in it, "
+                "The uploaded asset photo could not be used - no asset is visible in it, "
                 "so the asset name, make/model, condition and cost could not be verified. "
                 "Please retake the asset photo."
             )
@@ -1843,7 +1843,7 @@ def build_failure_msg(
                 text += " No tag/barcode photo was provided either."
             return _with_tag_result(text, output, enabled, tag_photo_absent=tag_photo_absent)
         return _with_tag_result(
-            "Asset photo not provided — only a tag/barcode photo was uploaded, so the "
+            "Asset photo not provided - only a tag/barcode photo was uploaded, so the "
             "asset name, make/model, condition and cost could not be verified.",
             output, enabled,
         )

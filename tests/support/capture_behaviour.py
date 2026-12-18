@@ -99,6 +99,7 @@ def capture_aa_e2e():
     import zxingcpp
 
     from additional_asset.core.models import AdditionalAssetRequest
+    from additional_asset.services import field_extraction as fx
     from additional_asset.services import pipeline as p
     from additional_asset.services import view_classifier as vc
 
@@ -125,6 +126,9 @@ def capture_aa_e2e():
             "expected_asset_visible": True, "inspection_reasoning": "stub", "condition": "Good",
             "serial_no": "5CD1234XYZ", "serial_source": "label", "user_names": ["Ravi Kumar"], "handwritten_names": [],
         },
+        # The separate serial / employee-name call (AA default since 3fad9e2) reads the same label as Phase 1.
+        "field_extraction": {"serial_no": "5CD1234XYZ", "serial_source": "label", "user_names": ["Ravi Kumar"],
+                             "handwritten_names": []},
         "pinecone_selection": {
             "recommendedcategory": "IT EQUIPMENT", "recommendedsubcategory": "LAPTOP",
             "recommendedmakemodel": "DELL", "recommendedmodel": "LATITUDE 5420",
@@ -146,7 +150,7 @@ def capture_aa_e2e():
         "makemodel": "DELL", "makemodelid": 5, "model": "LATITUDE 5420", "modelid": 50,
         "assetclass": "COMPUTERS", "assetclassid": 3, "_score": 0.81,
     }
-    for mod in (p, vc):
+    for mod in (p, vc, fx):
         if hasattr(mod, "call_llm_with_retry"):
             mod.call_llm_with_retry = fake_llm
     p.get_shared_models = lambda: ("gemini-test", "gemini-test")
@@ -163,7 +167,9 @@ def capture_aa_e2e():
         res = p.run_additional_asset(req, f"e2e-{route}")
         for volatile in ("request_id", "timings_ms", "llm_usage"):
             res.pop(volatile, None)
-        out[route] = {"calls": list(calls), "response": json.loads(json.dumps(res, default=str))}
+        # Sorted: the serial call runs in parallel with the main path, so its position varies run to run;
+        # the golden pins which calls are made and how often, not their timing.
+        out[route] = {"calls": sorted(calls), "response": json.loads(json.dumps(res, default=str))}
     return out
 
 

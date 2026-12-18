@@ -36,7 +36,7 @@ Same pipeline and `additional_asset/` package as the Azure Functions sibling; on
    - Pinecone query when `INCLUDE_PINECONE_LOOKUP=true` (filter by `customerid`; optional category/asset-class filters) → selection LLM → join ids/names
    - Cost recommendation when `COST_RECOMMENDATION_ENABLED=true`: text-only Gemini using Phase 1 `detectedAsset` + truncated `imageAnalysis` → market L–U (soft-fail → nulls)
 8. Join zxing + `merge_tag_fields` (zxing preferred on hit)
-9. HTTP response mapped to **PascalCase** business field names (`to_external_response`)
+9. HTTP response: the result is mapped to PascalCase names (`to_external_response`) and from those to the integration body (`to_integration_response`). Only the integration body is returned
 10. Structured step logs; optional file mirror under `debug/<request_id>.jsonl`
 
 Clients should allow **≥ 120 s** for a full analyze request.
@@ -76,54 +76,33 @@ Base prefix: `/api`.
 | `502` | Phase 1 hard failure (`PHASE1_*`) |
 | `500` | Unhandled server error |
 
-**Response keys (external):**  
-`ImageAnalysis`, `AssetName`, `Description`, `AssetClassName`, `MakeModel`, `CategoryName`, `SubCategoryName`, `MakeModelId`, `CategoryId`, `CustomerId`, `AssetClassId`, `SubCategoryId`, `AssetCondition`, `TagNumber`, `CostRecommendation`, `SuggestedSerialNo`, `SuggestedUserName`, `msg`, plus `request_id`, `llm_provider`, `timings_ms`, `llm_usage`, `error`.
+**Response: the integration document.** Every response is this body, error responses included, with the response header `X-Response-Format: integration`. Nothing has to be sent to ask for it: a request's `X-Response-Format` header, `?response_format=` query or `ResponseFormat` field is accepted and ignored. The former PascalCase body (`ImageAnalysis`, `AssetName`, `TagNumber`, `CostRecommendation`, ...) is no longer returned; it is only the internal step this body is mapped from. This route generates from the two photos and does not run match checks, so there is no `namedescriptionmatch`, `cost_check`, `assetname`, or `manual_review`. Names are `detectedAsset` and `detected_description`. Masters use `assetclassname` / `assetclassid`, `categoryname` / `categoryid`, `subcategoryname` / `subcategoryid`, `makemodel` / `makemodelid`, `model` / `modelid`. The tag is `finaltagnumber` and `finaltagsource`, with `barcodereadability`, `barcodeposition`, `ocrconfidence`, and `imageReadability`. A cost estimate uses `cost_lower_bound`, `cost_upper_bound`, and `currency`. `cost_range` is null. Non-photo inputs are copied back. `tagnumbersource`, `imageAnalysis`, `model_end_year`, `predicted_cost`, `cost_reasoning`, `valuation_confidence`, `llm_provider`, `timings_ms`, and `llm_usage` stay off this body; their values stay in the run's logs.
 
 **Serial number and employee name** (read from the photos, not verified):
 
-- `SuggestedSerialNo`: the maker's serial number of the tagged asset (label, nameplate, the asset's own screen, or a handwritten note on the asset, next to S/N, Serial No., Serial Number, Service Tag and similar). Never the tag number: a value equal to Gemini's own Phase 1 tag reading becomes `null` (zxing's decode is not used for this check).
-- `SuggestedUserName`: names in English letters from employee ID cards or badges, then names handwritten on a note or sticker on the asset, joined with `", "`. Printed "Allotted to" / "Issued to" labels, desk nameplates and names on screens, papers or visiting cards are ignored.
+- `suggested_serial_no`: the maker's serial number of the tagged asset (label, nameplate, the asset's own screen, or a handwritten note on the asset, next to S/N, Serial No., Serial Number, Service Tag and similar). Never the tag number: a value equal to Gemini's own Phase 1 tag reading becomes `null` (zxing's decode is not used for this check).
+- `suggested_user_name`: names in English letters from employee ID cards or badges, then names handwritten on a note or sticker on the asset, joined with `", "`. Printed "Allotted to" / "Issued to" labels, desk nameplates and names on screens, papers or visiting cards are ignored.
 - `msg`: specific sentences built by code from what Gemini reported (no extra tokens), or `null` when nothing needs checking (no names, one ID-card name, printed-label serial). Names first, then the serial, then "Please verify." Examples: "The ID card shows Ravi Kumar, but a handwritten note shows Anita Shah.", "Two ID cards were found: Ravi Kumar and Anita Shah.", "Employee name Anita Shah was read from a handwritten note.", "Handwritten notes show different names: A and B.", "Serial number 5CD1234ABC was read from a handwritten note.", "Serial number 5CD1234ABC was read from a screen."
 - With `LLM_EXTRACTION_MSG_ENABLED=true`, a due `msg` (handwritten, screen, several names) uses Gemini's own sentence (`extraction_note`, max 20 words) instead of the code sentences. Code still decides whether a `msg` appears, and falls back to the code sentences when the note is missing, too long, not plain English, or when code changed a value Gemini reported. The failure message below stays fixed.
-- Nothing found: all three are `null` (no `msg`). Extraction failed (the call failed after its retries, or with the switch off Phase 1's reply had none of the extraction keys): the fields are `null` and `msg` is "Serial number and employee name could not be read. Please check them manually." The rest of the response is not affected. With `SEPARATE_FIELD_EXTRACTION_ENABLED=false` (default) the rules are added to the Phase 1 prompt, so there is no extra call (their tokens are part of `llm_usage.by_phase.unified_phase1`). With `true` they come from one small extra Gemini call run in parallel with the main work (`timings_ms.field_extraction`, `timings_ms.field_extraction_wait`, `llm_usage.by_phase.field_extraction`).
+- Nothing found: all three are `null` (no `msg`). Extraction failed (the call failed after its retries, or with the switch off Phase 1's reply had none of the extraction keys): the fields are `null` and `msg` is "Serial number and employee name could not be read. Please check them manually." The rest of the response is not affected. With `SEPARATE_FIELD_EXTRACTION_ENABLED=false` (default) the rules are added to the Phase 1 prompt, so there is no extra call (in the step logs, their tokens are part of `llm_usage.by_phase.unified_phase1`). With `true` they come from one small extra Gemini call run in parallel with the main work (in the step logs: `timings_ms.field_extraction`, `timings_ms.field_extraction_wait`, `llm_usage.by_phase.field_extraction`).
 
-`CostRecommendation` is **always** present. When cost is disabled or soft-fails, every nested field is `null`.
+**Cost fields.** `currency`, `cost_lower_bound`, `cost_upper_bound`, and `model_release_year` are **always** present. When cost is disabled or soft-fails they are `null`. `cost_range`, `cost_acceptance_lower`, and `cost_acceptance_upper` are always `null` on this route.
 
-```json
-"CostRecommendation": {
-  "CostLowerBound": null,
-  "CostUpperBound": null,
-  "PredictedCost": null,
-  "CostRange": null,
-  "Currency": null,
-  "IdentifiedModel": null,
-  "AssetClass": null,
-  "ValuationConfidence": null,
-  "CostReasoning": null,
-  "ModelReleaseYear": null,
-  "ModelEndYear": null
-}
-```
-
-When `COST_RECOMMENDATION_ENABLED=true` and the call succeeds, bounds are filled (example):
+When `COST_RECOMMENDATION_ENABLED=true` and the call succeeds, the market band is filled (example):
 
 ```json
-"CostRecommendation": {
-  "CostLowerBound": 45000.0,
-  "CostUpperBound": 72000.0,
-  "PredictedCost": 58500.0,
-  "CostRange": "45000-72000",
-  "Currency": "INR",
-  "IdentifiedModel": "ASUS Vivobook S",
-  "AssetClass": "laptop",
-  "ValuationConfidence": 0.82,
-  "CostReasoning": "India new corporate buying range for this consumer laptop line.",
-  "ModelReleaseYear": 2023,
-  "ModelEndYear": null
-}
+"currency": "INR",
+"cost_lower_bound": 45000.0,
+"cost_upper_bound": 72000.0,
+"cost_acceptance_lower": null,
+"cost_acceptance_upper": null,
+"cost_range": null,
+"model_release_year": 2023
 ```
 
-Timings may include `cost_recommendation` and `cost_pinecone_wall` (wall clock of the overlapped Pinecone + cost window). `llm_usage.by_phase.cost_recommendation` appears only when the cost call ran.
+The rest of the estimate is not returned. The `cost_recommendation` step log carries it: `predicted_cost`, `cost_range`, `identified_model`, `asset_class`, `valuation_confidence`, `cost_reasoning`, and `model_end_year`.
+
+`timings_ms` and `llm_usage` are not returned either. The `exit` step log carries `timings_ms`, which may include `cost_recommendation` and `cost_pinecone_wall` (wall clock of the overlapped Pinecone + cost window). The `llm_usage` step log carries the token counts; `by_phase.cost_recommendation` appears only when the cost call ran.
 
 ### `GET /api/health`
 
@@ -244,7 +223,7 @@ See `.env.example` for a ready template; cost flags also live in local `.env`. *
 
 | Value | Behaviour |
 |-------|-----------|
-| `COST_RECOMMENDATION_ENABLED=false` | Existing latency; `CostRecommendation` all null; debug logs `skipped` |
+| `COST_RECOMMENDATION_ENABLED=false` | Existing latency; the cost fields (`currency`, `cost_lower_bound`, `cost_upper_bound`, `model_release_year`) are null; debug logs `skipped` |
 | `COST_RECOMMENDATION_ENABLED=true` | After Phase 1, cost runs **in parallel with Pinecone**; restart Uvicorn after changing `.env` |
 
 Cost failures never fail the HTTP request (soft-fail → null cost fields). Phase 1 identity/tag/condition prompts are unchanged.

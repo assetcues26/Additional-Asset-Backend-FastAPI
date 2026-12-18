@@ -109,8 +109,12 @@ def _detect_product_categories(text: str, *, form_factor_context: bool = True) -
     return found
 
 
+_FURNITURE_FAMILIES = frozenset({"chair", "table", "cabinet", "sofa"})
+_IT_FAMILIES = frozenset({"tv", "monitor", "laptop", "printer", "phone", "mouse", "ac"})
+
+
 def _families_conflict(name_cats: set[str], detected_cats: set[str]) -> bool:
-    """Same incompatible pairs as main, plus AC ↔ other-type (AA HVAC coverage)."""
+    """Same incompatible pairs as main, plus AC ↔ other-type and furniture ↔ IT."""
     if not name_cats or not detected_cats:
         return False
     if name_cats & detected_cats:
@@ -124,6 +128,9 @@ def _families_conflict(name_cats: set[str], detected_cats: set[str]) -> bool:
         or ("printer" in name_cats and "monitor" in detected_cats)
         or ("chair" in name_cats and detected_cats - {"chair"})
         or ("ac" in name_cats and detected_cats - {"ac"})
+        # Furniture master rows must not stick to IT vision (CategoryId Furniture + laptop photo).
+        or bool(name_cats & _IT_FAMILIES and detected_cats & _FURNITURE_FAMILIES)
+        or bool(name_cats & _FURNITURE_FAMILIES and detected_cats & _IT_FAMILIES)
     )
     return bool(incompatible)
 
@@ -134,6 +141,34 @@ def _product_category_conflict(vision_or_name_text: str, row_or_other_text: str)
         _detect_product_categories(vision_or_name_text),
         _detect_product_categories(row_or_other_text),
     )
+
+
+_PLACEHOLDER_SUBCATEGORY_RE = re.compile(
+    r"^\s*sub\s*cat(?:egory)?\s*\d+\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_placeholder_subcategory(value: Any) -> bool:
+    """True for junk master labels like 'Sub CAt 110'."""
+    return bool(_PLACEHOLDER_SUBCATEGORY_RE.match(str(value or "")))
+
+
+def should_refuse_master_selection(
+    *,
+    vision_text: str,
+    category: Any = None,
+    subcategory: Any = None,
+    makemodel: Any = None,
+    model: Any = None,
+) -> str | None:
+    """Return a refuse reason when the selected master conflicts with vision / is junk."""
+    if is_placeholder_subcategory(subcategory):
+        return "placeholder_subcategory"
+    row_text = join_vision_texts(category, subcategory, makemodel, model)
+    if vision_text and row_text and _product_category_conflict(vision_text, row_text):
+        return "category_vision_conflict"
+    return None
 
 
 def filter_pinecone_candidates_by_vision(
@@ -157,6 +192,8 @@ def filter_pinecone_candidates_by_vision(
     keys = ("subcategory", "makemodel", "model")
     kept: list[dict] = []
     for candidate in candidates:
+        if is_placeholder_subcategory(candidate.get("subcategory")):
+            continue
         row_text = join_vision_texts(*(candidate.get(key) for key in keys))
         if _product_category_conflict(detected_text, row_text):
             continue

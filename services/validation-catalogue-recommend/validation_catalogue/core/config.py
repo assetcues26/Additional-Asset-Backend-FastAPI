@@ -56,7 +56,8 @@ def speculative_wave2_enabled() -> bool:
 
 def speculative_pinecone_wave1_enabled() -> bool:
     """Pre-query Pinecone during Wave 1 from user AssetName/Description when present."""
-    return _bool("SPECULATIVE_PINECONE_WAVE1_ENABLED", "false")
+    # Default on: overlaps embed+query with Phase 1 and cuts catalogue wait on the critical path.
+    return _bool("SPECULATIVE_PINECONE_WAVE1_ENABLED", "true")
 
 
 def wave1_name_match_enabled() -> bool:
@@ -72,9 +73,9 @@ def gemini_explicit_cache_enabled() -> bool:
 def separate_field_extraction_enabled() -> bool:
     """Where SuggestedSerialNo / SuggestedUserName are read from the photos.
 
-    False (default): the rules are appended to the Phase 1 prompt (no extra call).
-    True: one small extra Gemini call with both photos, run in parallel with the main
-    work; the Phase 1 prompt is left exactly as before.
+    False (default): the rules are appended to the Phase 1 prompt (no extra LLM call).
+    True: one small extra Gemini call with both photos, run in parallel with the main work.
+    Default false keeps VCR closer to the 3.5-4.5s critical-path budget (one fewer call).
     """
     return _bool("SEPARATE_FIELD_EXTRACTION_ENABLED", "false")
 

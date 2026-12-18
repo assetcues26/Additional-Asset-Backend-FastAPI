@@ -1,12 +1,15 @@
 {
  "content": {
   "calls": [
-   "unified_phase1",
-   "pinecone_selection"
+   "field_extraction",
+   "pinecone_selection",
+   "unified_phase1"
   ],
   "response": {
    "assetclassid": 3,
    "assetclassname": "COMPUTERS",
+   "barcodeposition": "front",
+   "barcodereadability": "A",
    "categoryid": 11,
    "categoryname": "IT EQUIPMENT",
    "condition": null,
@@ -33,6 +36,10 @@
    "model_release_year": null,
    "modelid": 50,
    "predicted_cost": null,
+   "recommendedcategory": "IT EQUIPMENT",
+   "recommendedmakemodel": "DELL",
+   "recommendedmodel": "LATITUDE 5420",
+   "recommendedsubcategory": "LAPTOP",
    "subcategoryid": 111,
    "subcategoryname": "LAPTOP",
    "suggested_serial_no": "5CD1234XYZ",
@@ -45,12 +52,15 @@
   "calls": [
    "blind_view",
    "blind_view",
-   "unified_phase1",
-   "pinecone_selection"
+   "field_extraction",
+   "pinecone_selection",
+   "unified_phase1"
   ],
   "response": {
    "assetclassid": 3,
    "assetclassname": "COMPUTERS",
+   "barcodeposition": "front",
+   "barcodereadability": "A",
    "categoryid": 11,
    "categoryname": "IT EQUIPMENT",
    "condition": null,
@@ -77,6 +87,10 @@
    "model_release_year": null,
    "modelid": 50,
    "predicted_cost": null,
+   "recommendedcategory": "IT EQUIPMENT",
+   "recommendedmakemodel": "DELL",
+   "recommendedmodel": "LATITUDE 5420",
+   "recommendedsubcategory": "LAPTOP",
    "subcategoryid": 111,
    "subcategoryname": "LAPTOP",
    "suggested_serial_no": "5CD1234XYZ",

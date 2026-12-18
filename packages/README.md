@@ -1,4 +1,4 @@
-# `additional_asset` — shared package (version 3.2.0)
+# `additional_asset` — shared package (version 3.2.2)
 
 One package used by both services, replacing the two diverged copies (REVIEW.md R-011):
 
